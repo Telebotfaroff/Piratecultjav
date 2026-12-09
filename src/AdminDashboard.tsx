@@ -18,7 +18,7 @@ const panelClass = 'rounded-2xl border border-slate-800 bg-slate-900/70 p-5';
 const inputClass = 'w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-indigo-500';
 const buttonClass = 'rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50';
 
-function Stat({ label, value, hint }: { label: string; value: unknown; hint?: string }) {
+function Stat({ label, value, hint }: { label: string; value: React.ReactNode; hint?: string }) {
   return <div className={panelClass}><p className="text-xs font-medium uppercase tracking-wider text-slate-500">{label}</p><p className="mt-2 text-3xl font-semibold text-white">{value ?? '—'}</p>{hint && <p className="mt-1 text-xs text-slate-500">{hint}</p>}</div>;
 }
 
