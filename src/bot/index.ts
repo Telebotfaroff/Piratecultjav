@@ -20,7 +20,7 @@ import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchRe
 import { registerPaymentEvents } from './events/payments.ts';
 import { getActiveBotRole as getStoredActiveBotRole, setActiveBotRole } from './state.ts';
 import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePremiumPackage, sendPremiumStore, sendPremiumInvoice } from './premium.ts';
-import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
+import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueHistoricalSource, enqueueForwardedHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
 import { registerTelegramErrorHandler } from './middleware/errorHandler.ts';
 import { registerUserTrackingMiddleware } from './middleware/userTracking.ts';
 import { issueAdminWebLoginToken } from '../services/adminWebAuth.ts';
@@ -3651,24 +3651,36 @@ deliveryBot?.command('start', async (ctx) => {
       return configureNotificationChannel(ctx, type, channelId);
     }
 
-    if (session.action === 'historical_source_add' && session.step === 'awaiting_channel' && 'text' in ctx.message) {
-      const input = ctx.message.text.trim();
-      if (input === '/cancel') {
+    if (session.action === 'historical_source_add' && session.step === 'awaiting_channel') {
+      if ('text' in ctx.message && /^\\/cancel(?:@\\w+)?$/i.test(ctx.message.text.trim())) {
         await clearAdminSession(ctx.from.id);
         return ctx.reply('Historical source setup cancelled.');
       }
+      const origin = 'forward_origin' in ctx.message ? ctx.message.forward_origin : undefined;
+      if (!origin || origin.type !== 'channel') {
+        return ctx.reply(
+          '❌ Please forward a post directly from the source channel (not a copied message). The forwarded post must show its original channel.\\n\\nSend /cancel to stop.',
+          { parse_mode: 'HTML' },
+        );
+      }
       try {
-        const result = await enqueueHistoricalSource(input, ctx.from.id);
+        const result = await enqueueForwardedHistoricalSource({
+          sourceChatId: String(origin.chat.id),
+          sourceUsername: origin.chat.username || null,
+          title: origin.chat.title || origin.chat.username || String(origin.chat.id),
+          latestMessageId: origin.message_id,
+          requestedBy: ctx.from.id,
+        });
         await clearAdminSession(ctx.from.id);
         const label = escapeHtml(result.source.title || result.source.source_username || result.source.source_chat_id);
         await ctx.reply(
-          (result.alreadyQueued ? 'ℹ️ This source already has an active job.' : '✅ Historical indexing job queued.') +
-          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📚 Range: <b>All available messages</b>\n\nThe worker will validate channel access and begin scanning.',
+          (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Bot API historical forwarding job queued.') +
+          '\\n\\n📡 Source: <b>' + label + '</b>\\n🆔 Job: <code>#' + result.jobId + '</code>\\n📍 Starting message: <code>' + origin.message_id + '</code>\\n📦 Destination: <b>Existing dump channel</b>\\n\\nThe worker will walk backwards through available message IDs and forward each available post.',
           { parse_mode: 'HTML' },
         );
         return showHistoricalIndexer(ctx, false);
       } catch (error) {
-        return ctx.reply('❌ Could not add source: ' + escapeHtml(error instanceof Error ? error.message : String(error)) + '\n\nTry again or send /cancel.', { parse_mode: 'HTML' });
+        return ctx.reply('❌ Could not queue forwarded source: ' + escapeHtml(error instanceof Error ? error.message : String(error)) + '\\n\\nCheck that the bot can access both channels, then try again or send /cancel.', { parse_mode: 'HTML' });
       }
     }
 
