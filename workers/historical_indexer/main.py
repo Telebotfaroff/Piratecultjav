@@ -227,7 +227,7 @@ class HistoricalIndexer:
                 unix_datetime(origin.get("date")), json.dumps(metadata),
                 part_key[:180] if part_key else None, part_number, part_total,
             )
-            if inserted:
+            if inserted and item.get("file_id"):
                 await connection.execute(
                     """
                     INSERT INTO public.media_bot_refs
@@ -329,16 +329,39 @@ class HistoricalIndexer:
                     )
                 except BotApiError as exc:
                     description = str(exc).lower()
-                    if exc.error_code == 429:
-                        raise
-                    if exc.error_code == 400 and any(term in description for term in (
+                    if exc.error_code != 400 or not any(term in description for term in (
                         "message to forward not found", "message can't be forwarded",
                         "message_id_invalid", "message identifier is not specified",
+                        "protected content",
                     )):
-                        LOG.warning("Forward batch unavailable; skipping IDs %s..%s | %s", lower, cursor, exc)
-                        forwarded = []
-                    else:
                         raise
+                    # A single protected/deleted post can make a bulk request fail.
+                    # Fall back to individual forwards so one bad ID cannot discard
+                    # the other valid posts in the same range.
+                    LOG.warning("Bulk forward rejected; retrying IDs individually | range=%s..%s | %s", lower, cursor, exc)
+                    forwarded = []
+                    for message_id in message_ids:
+                        try:
+                            item = await self.api_call(
+                                "forwardMessage",
+                                {
+                                    "chat_id": self.dump_chat_id,
+                                    "from_chat_id": source_chat_id,
+                                    "message_id": message_id,
+                                    "disable_notification": True,
+                                },
+                            )
+                            if isinstance(item, dict):
+                                forwarded.append(item)
+                        except BotApiError as single_error:
+                            single_description = str(single_error).lower()
+                            if single_error.error_code == 400 and any(term in single_description for term in (
+                                "message to forward not found", "message can't be forwarded",
+                                "message_id_invalid", "message identifier is not specified",
+                                "protected content",
+                            )):
+                                continue
+                            raise
 
                 forwarded = forwarded if isinstance(forwarded, list) else []
                 for forwarded_message in forwarded:
