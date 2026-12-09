@@ -2,7 +2,8 @@ import express, { Request, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
-import { config, validateConfig, isAdminApiKeyValid } from './config.ts';
+import { config, validateConfig, isAdmin, isAdminApiKeyValid } from './config.ts';
+import { consumeAdminWebLoginToken } from './services/adminWebAuth.ts';
 import { checkSupabaseConnection } from './database/supabase.ts';
 import { countVideos, searchVideos, getVideoById, toPublicVideo } from './services/videos.ts';
 import { countJobs, createIndexJob, getRecentJobs, retryJob } from './services/indexJobs.ts';
@@ -120,6 +121,32 @@ export function createApp(): express.Express {
   });
   app.use(httpMetricsMiddleware);
   app.use(express.json({ limit: '100kb' }));
+
+  // One-time login tokens are issued by the Telegram Admin Bot and consumed exactly once.
+  app.post('/api/auth/token-login', publicRateLimit, async (req: Request, res: Response) => {
+    const supplied = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!supplied) return res.status(400).json({ ok: false, error: 'Login token is required' });
+
+    try {
+      const adminTelegramId = await consumeAdminWebLoginToken(supplied);
+      if (!adminTelegramId || !isAdmin(adminTelegramId)) {
+        return res.status(401).json({ ok: false, error: 'Invalid, expired, or already used token' });
+      }
+
+      const sessionToken = crypto.randomBytes(32).toString('hex');
+      adminSessions.set(sessionToken, Date.now() + config.adminSessionTtlMs);
+      const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
+      res.setHeader(
+        'Set-Cookie',
+        `pc_admin=${encodeURIComponent(sessionToken)}; HttpOnly; Path=/; SameSite=Strict; Max-Age=${Math.floor(config.adminSessionTtlMs / 1000)}${secure}`
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, authenticated: true });
+    } catch (err) {
+      console.error('[AdminAuth] Token verification failed:', err instanceof Error ? err.message : String(err));
+      return res.status(503).json({ ok: false, error: 'Could not verify token right now. Please try again.' });
+    }
+  });
 
   app.post('/api/auth/login', publicRateLimit, (req: Request, res: Response) => {
     if (!isAdminApiKeyValid(config.adminApiKey)) {
