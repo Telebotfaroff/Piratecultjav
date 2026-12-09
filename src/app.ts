@@ -1,17 +1,19 @@
 import express, { Request, Response } from 'express';
+import { Telegraf } from 'telegraf';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import { config, validateConfig, isAdmin, isAdminApiKeyValid } from './config.ts';
 import { consumeAdminWebLoginToken } from './services/adminWebAuth.ts';
 import { checkSupabaseConnection } from './database/supabase.ts';
-import { countVideos, searchVideos, getVideoById, toPublicVideo } from './services/videos.ts';
+import { countVideos, searchVideos, searchAdminVideos, getVideoById, toPublicVideo, updateVideoStatus, updateVideoMetadata, deleteVideo } from './services/videos.ts';
 import { countJobs, createIndexJob, getRecentJobs, retryJob } from './services/indexJobs.ts';
 import { countUsers, getBroadcastRecipientPage } from './services/users.ts';
 import { javtifulProvider } from './providers/javtiful/index.ts';
 import { extractCodes, normalizeCode } from './services/code.ts';
 import { getAllSettings, setSetting } from './services/settings.ts';
-import { isBotActive, getControllerBot, getDeliveryBot, getBotUsername, getBotRuntimeStatus } from './bot/index.ts';
+import { isBotActive, getControllerBot, getDeliveryBot, getBotUsername, getBotRuntimeStatus, restartDeliveryBotRuntime } from './bot/index.ts';
+import { addDeliveryBot, getDeliveryBots, getActiveDeliveryBotId, selectDeliveryBot, removeDeliveryBot } from './services/deliveryBots.ts';
 import { indexerWorker } from './workers/indexer.ts';
 import { getScreenshotImagesByCode, getScreenshotImageById } from './services/screenshotImages.ts';
 import { getHttpMetrics, httpMetricsMiddleware } from './services/observability.ts';
@@ -376,6 +378,171 @@ export function createApp(): express.Express {
     } catch (err: unknown) {
       const errMsg = err instanceof Error ? err.message : String(err);
       res.status(500).json({ ok: false, error: errMsg });
+    }
+  });
+
+  // Protected delivery bot manager. Bot tokens are accepted once and never returned to the browser.
+  app.get('/api/admin/delivery-bots', adminOnly, async (_req: Request, res: Response) => {
+    try {
+      const [bots, activeId] = await Promise.all([getDeliveryBots(), getActiveDeliveryBotId()]);
+      const runtime = getBotRuntimeStatus();
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({
+        ok: true,
+        activeId,
+        runtime,
+        bots: bots.map(({ id, name, username, addedAt }) => ({
+          id, name, username, addedAt, active: id === activeId,
+        })),
+      });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/admin/delivery-bots', adminOnly, async (req: Request, res: Response) => {
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 32) : '';
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+    if (!name || !token || token.length > 256) {
+      return res.status(400).json({ ok: false, error: 'A bot name and valid Telegram bot token are required.' });
+    }
+
+    try {
+      const candidate = new Telegraf(token);
+      const info = await candidate.telegram.getMe();
+      const controllerTokens = [config.botToken, config.backupBotToken].filter(Boolean);
+      for (const controllerToken of controllerTokens) {
+        try {
+          const controller = await new Telegraf(controllerToken).telegram.getMe();
+          if (controller.id === info.id) {
+            return res.status(400).json({ ok: false, error: 'The Admin Bot cannot be registered as a Delivery Bot.' });
+          }
+        } catch {
+          // An unavailable optional backup token must not block adding a valid delivery bot.
+        }
+      }
+
+      await addDeliveryBot({
+        id: String(info.id),
+        name,
+        username: info.username || '',
+        token,
+      });
+      const activeId = await getActiveDeliveryBotId();
+      const selected = activeId === String(info.id);
+      const restarted = selected ? await restartDeliveryBotRuntime() : false;
+      const [bots, runtime] = await Promise.all([getDeliveryBots(), Promise.resolve(getBotRuntimeStatus())]);
+      return res.status(201).json({
+        ok: true,
+        selected,
+        runtimeStarted: selected && restarted,
+        restartRequired: selected && !restarted,
+        activeId,
+        runtime,
+        bots: bots.map(({ id, name: botName, username, addedAt }) => ({
+          id, name: botName, username, addedAt, active: id === activeId,
+        })),
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      const duplicate = /already registered/i.test(message);
+      return res.status(duplicate ? 409 : 400).json({ ok: false, error: duplicate ? message : 'Telegram rejected the bot token or the bot could not be saved.' });
+    }
+  });
+
+  app.post('/api/admin/delivery-bots/:id/select', adminOnly, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').slice(0, 64);
+      await selectDeliveryBot(id);
+      const runtimeStarted = await restartDeliveryBotRuntime();
+      const runtime = getBotRuntimeStatus();
+      return res.json({
+        ok: true,
+        activeId: id,
+        runtimeStarted,
+        restartRequired: !runtimeStarted,
+        runtime,
+      });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/admin/delivery-bots/:id', adminOnly, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '').slice(0, 64);
+      const activeBefore = await getActiveDeliveryBotId();
+      const result = await removeDeliveryBot(id);
+      const runtimeStarted = activeBefore === id ? await restartDeliveryBotRuntime() : getBotRuntimeStatus().deliveryActive;
+      const [bots, activeId] = await Promise.all([getDeliveryBots(), getActiveDeliveryBotId()]);
+      return res.json({
+        ok: true,
+        removedId: result.removed.id,
+        activeId,
+        runtimeStarted,
+        restartRequired: activeBefore === id && Boolean(result.active) && !runtimeStarted,
+        runtime: getBotRuntimeStatus(),
+        bots: bots.map(({ id: botId, name, username, addedAt }) => ({
+          id: botId, name, username, addedAt, active: botId === activeId,
+        })),
+      });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Catalogue moderation includes every status; public routes still expose available videos only.
+  app.get('/api/admin/catalog', adminOnly, async (req: Request, res: Response) => {
+    try {
+      const query = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, PUBLIC_SEARCH_MAX_LENGTH) : '';
+      const rawStatus = typeof req.query.status === 'string' ? req.query.status : 'all';
+      const allowedStatuses = ['all', 'pending', 'available', 'failed', 'disabled'] as const;
+      if (!allowedStatuses.includes(rawStatus as typeof allowedStatuses[number])) {
+        return res.status(400).json({ ok: false, error: 'Invalid catalogue status filter.' });
+      }
+      const limit = Math.min(Math.max(Number.parseInt(String(req.query.limit || '30'), 10) || 30, 1), 100);
+      const offset = Math.min(Math.max(Number.parseInt(String(req.query.offset || '0'), 10) || 0, 0), 100000);
+      const result = await searchAdminVideos(query, rawStatus as typeof allowedStatuses[number], limit, offset);
+      res.setHeader('Cache-Control', 'no-store');
+      return res.json({ ok: true, videos: result.videos.map(toPublicVideo), total: result.total });
+    } catch (err) {
+      return res.status(500).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.patch('/api/admin/catalog/:id', adminOnly, async (req: Request, res: Response) => {
+    try {
+      const id = String(req.params.id || '');
+      const updates: Record<string, unknown> = {};
+      if (typeof req.body?.title === 'string') updates.title = req.body.title.trim().slice(0, 500);
+      if (typeof req.body?.description === 'string' || req.body?.description === null) updates.description = req.body.description === null ? null : req.body.description.slice(0, 5000);
+      if (typeof req.body?.status === 'string') {
+        if (!['available', 'disabled'].includes(req.body.status)) {
+          return res.status(400).json({ ok: false, error: 'Status must be available or disabled.' });
+        }
+        const updated = await updateVideoStatus(id, req.body.status);
+        if (updates.title !== undefined || updates.description !== undefined) {
+          const metadataUpdated = await updateVideoMetadata(id, updates as { title?: string; description?: string | null });
+          return res.json({ ok: true, video: toPublicVideo(metadataUpdated) });
+        }
+        return res.json({ ok: true, video: toPublicVideo(updated) });
+      }
+      if (updates.title === undefined && updates.description === undefined) {
+        return res.status(400).json({ ok: false, error: 'No supported catalogue changes were provided.' });
+      }
+      const updated = await updateVideoMetadata(id, updates as { title?: string; description?: string | null });
+      return res.json({ ok: true, video: toPublicVideo(updated) });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/admin/catalog/:id', adminOnly, async (req: Request, res: Response) => {
+    try {
+      await deleteVideo(String(req.params.id || ''));
+      return res.json({ ok: true });
+    } catch (err) {
+      return res.status(400).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
 
