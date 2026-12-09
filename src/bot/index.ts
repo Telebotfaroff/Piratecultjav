@@ -1802,7 +1802,7 @@ deliveryBot?.command('start', async (ctx) => {
     await setAdminSession(ctx.from!.id, 'historical_source_add', 'awaiting_channel');
     await ctx.answerCbQuery();
     return ctx.reply(
-      '➕ <b>Add Historical Source</b>\\n\\nForward the <b>latest post</b> from the channel you want to index. I will identify its channel and message ID, then forward older available posts into the existing dump channel.\\n\\nThe Admin Bot must be an administrator in both the source channel and dump channel, with permission to post in the dump channel. No user session is needed.\\n\\nSend /cancel to stop.',
+      '➕ <b>Add Historical Source</b>\n\nForward the <b>latest post</b> from the channel you want to index. I will identify its channel and message ID, then forward older available posts into the existing dump channel.\n\nThe Admin Bot must be an administrator in both the source channel and dump channel, with permission to post in the dump channel. No user session is needed.\n\nSend /cancel to stop.',
       { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'admin:history:add:cancel')]]) },
     );
   });
@@ -3652,14 +3652,14 @@ deliveryBot?.command('start', async (ctx) => {
     }
 
     if (session.action === 'historical_source_add' && session.step === 'awaiting_channel') {
-      if ('text' in ctx.message && /^\\/cancel(?:@\\w+)?$/i.test(ctx.message.text.trim())) {
+      if ('text' in ctx.message && ctx.message.text.trim() === '/cancel') {
         await clearAdminSession(ctx.from.id);
         return ctx.reply('Historical source setup cancelled.');
       }
       const origin = 'forward_origin' in ctx.message ? ctx.message.forward_origin : undefined;
       if (!origin || origin.type !== 'channel') {
         return ctx.reply(
-          '❌ Please forward a post directly from the source channel (not a copied message). The forwarded post must show its original channel.\\n\\nSend /cancel to stop.',
+          '❌ Please forward a post directly from the source channel (not a copied message). The forwarded post must show its original channel.\n\nSend /cancel to stop.',
           { parse_mode: 'HTML' },
         );
       }
@@ -3675,12 +3675,12 @@ deliveryBot?.command('start', async (ctx) => {
         const label = escapeHtml(result.source.title || result.source.source_username || result.source.source_chat_id);
         await ctx.reply(
           (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Bot API historical forwarding job queued.') +
-          '\\n\\n📡 Source: <b>' + label + '</b>\\n🆔 Job: <code>#' + result.jobId + '</code>\\n📍 Starting message: <code>' + origin.message_id + '</code>\\n📦 Destination: <b>Existing dump channel</b>\\n\\nThe worker will walk backwards through available message IDs and forward each available post.',
+          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📍 Starting message: <code>' + origin.message_id + '</code>\n📦 Destination: <b>Existing dump channel</b>\n\nThe worker will walk backwards through available message IDs and forward each available post.',
           { parse_mode: 'HTML' },
         );
         return showHistoricalIndexer(ctx, false);
       } catch (error) {
-        return ctx.reply('❌ Could not queue forwarded source: ' + escapeHtml(error instanceof Error ? error.message : String(error)) + '\\n\\nCheck that the bot can access both channels, then try again or send /cancel.', { parse_mode: 'HTML' });
+        return ctx.reply('❌ Could not queue forwarded source: ' + escapeHtml(error instanceof Error ? error.message : String(error)) + '\n\nCheck that the bot can access both channels, then try again or send /cancel.', { parse_mode: 'HTML' });
       }
     }
 
