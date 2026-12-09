@@ -57,14 +57,14 @@ Render runs one container and one application entry point:
 - Express website and API
 - Controller and delivery Telegram bots using long polling
 - Existing Node.js indexing worker
-- Optional Pyrogram historical indexer as a supervised child process
+- Optional Telegram Bot API historical forwarder as a supervised child process
 
 Use the Dockerfile; do not create separate Render services for the bots or indexers. Render supplies `PORT` automatically, and the service health check uses `/health`.
 
 Add the required environment variables in the Render dashboard:
 `BOT_TOKEN`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`, `DATABASE_URL`, `ADMIN_API_KEY`, `ADMIN_IDS`, and `DUMP_CHAT_ID`. Add `BACKUP_BOT_TOKEN` if you want controller-bot failover. Keep secrets in Render Environment settings, not in the repository.
 
-The Docker image installs Node.js dependencies and the Python dependencies for the optional Pyrogram worker. The historical worker is disabled by default. Set `HISTORICAL_INDEXER_ENABLED=true` after `DATABASE_URL`, `API_ID`, `API_HASH`, and a Pyrogram session are ready. Prefer `PYROGRAM_SESSION_STRING` in Render Environment settings; it takes priority and does not require `SESSION_ENCRYPTION_KEY`. If that variable is empty, the worker falls back to the encrypted Supabase session and requires `SESSION_ENCRYPTION_KEY`. Its process is restarted with backoff if it exits, and it receives SIGTERM during graceful application shutdown.
+The Docker image installs Node.js dependencies and the lightweight Python dependency for the optional Bot API historical forwarder. The historical worker is disabled by default. Set `HISTORICAL_INDEXER_ENABLED=true`; no `API_ID`, `API_HASH`, phone login, `SESSION_ENCRYPTION_KEY`, or Pyrogram session is required. The worker automatically receives the active controller bot token and the existing `DUMP_CHAT_ID` from the application. To index a channel, open `/history` in the Admin Bot, choose **Add Channel**, and forward a recent post from that channel. The bot must be an administrator in the source channel and the dump channel. It forwards available posts backwards from the forwarded message ID, checkpoints each batch, and respects pause/resume controls. Telegram's Bot API cannot enumerate channel history, so missing/deleted message IDs are probed and skipped. The worker restarts with backoff if it exits and receives SIGTERM during graceful application shutdown.
 
 Telegram long polling is the default. Do not configure webhook variables for this deployment.
 
