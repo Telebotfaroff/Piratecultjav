@@ -182,3 +182,12 @@ The Admin Bot also responds to `/start`. Its Telegram command menu is separate f
 Set `PUBLIC_APP_URL` to the public website origin (for example, `https://piratecultjav.onrender.com`). The legacy `ADMIN_API_KEY` remains optional for trusted scripts; it is not needed for browser dashboard login.
 
 The dashboard currently includes system overview, index-job queue/retry, user broadcast, force-sub channel management, and runtime settings.
+
+### Delivery bot management and catalogue moderation
+
+The website admin dashboard at `/admin` also provides:
+
+- **Delivery Bots:** validate and register BotFather tokens, view registered bots, switch the active delivery bot, and remove old bot configurations. Tokens are never returned to the browser. Switching an existing runtime bot replaces only the Delivery Bot poller; the Admin Bot remains running. If the first Delivery Bot is added after startup, restart the Render service once so its handlers initialize.
+- **Catalogue:** search all video records (including pending, failed, and hidden entries), filter by status, edit titles/descriptions, publish or hide entries, and permanently delete a catalogue record after confirmation.
+
+All management endpoints require the website admin session. The public homepage and public video APIs continue to show only records with `status=available`.
