@@ -24,7 +24,7 @@ No `API_ID`, `API_HASH`, `SESSION_ENCRYPTION_KEY`, `PYROGRAM_SESSION_STRING`, or
 5. Deploy the V2 branch and open `/history` in the Admin Bot.
 6. Choose **Add Historical Source**, then forward a recent post directly from the source channel.
 
-The forwarded post provides the source channel ID and the newest message ID to scan. The worker starts at that message ID and moves backwards through message IDs, forwarding every available post into the existing dump channel. Telegram's Bot API does not expose a channel-history listing endpoint, so the worker probes IDs in bounded batches; deleted, inaccessible, or non-forwardable IDs are skipped.
+The forwarded post provides the source channel ID and the newest message ID to scan. The worker uses that message ID as the upper boundary and scans message IDs from oldest to newest, forwarding every available post in the channel's original order into the existing dump channel. Telegram's Bot API does not expose a channel-history listing endpoint, so the worker probes IDs in bounded batches; deleted, inaccessible, or non-forwardable IDs are skipped.
 
 ## Job behaviour
 
