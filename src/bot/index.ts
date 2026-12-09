@@ -203,8 +203,8 @@ function setupBots(controllerBot: Telegraf, deliveryBot: Telegraf | null): void 
       return ctx.reply('This is the PiratecultJAV administration bot. Access is restricted.');
     }
     return ctx.reply(
-      '🛠 <b>PiratecultJAV Admin Bot</b>\\n\\n' +
-      'Use /webadmin to generate a one-time website dashboard login token.\\n' +
+      '🛠 <b>PiratecultJAV Admin Bot</b>\n\n' +
+      'Use /webadmin to generate a one-time website dashboard login token.\n' +
       'Use /admin or /settings to open Telegram administration.',
       { parse_mode: 'HTML' },
     );
@@ -222,14 +222,14 @@ function setupBots(controllerBot: Telegraf, deliveryBot: Telegraf | null): void 
         process.env.PUBLIC_APP_URL ||
         process.env.RENDER_EXTERNAL_URL ||
         (process.env.RENDER_EXTERNAL_HOSTNAME ? 'https://' + process.env.RENDER_EXTERNAL_HOSTNAME : 'https://piratecultjav.onrender.com')
-      ).replace(/\\/$/, '');
+      ).replace(/\/$/, '');
       const loginUrl = baseUrl + '/admin';
       return ctx.reply(
-        '🔐 <b>Website Admin Login</b>\\n\\n' +
-        '1. Open: <a href="' + escapeHtml(loginUrl) + '">Admin Dashboard</a>\\n' +
-        '2. Copy and paste this one-time token into the login page.\\n\\n' +
-        '<code>' + escapeHtml(issued.token) + '</code>\\n\\n' +
-        '⏳ Expires in 5 minutes. The token can be used once only.\\n' +
+        '🔐 <b>Website Admin Login</b>\n\n' +
+        '1. Open: <a href="' + escapeHtml(loginUrl) + '">Admin Dashboard</a>\n' +
+        '2. Copy and paste this one-time token into the login page.\n\n' +
+        '<code>' + escapeHtml(issued.token) + '</code>\n\n' +
+        '⏳ Expires in 5 minutes. The token can be used once only.\n' +
         'After login, your browser session remains active for up to 12 hours.',
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
       );
@@ -1780,7 +1780,7 @@ deliveryBot?.command('start', async (ctx) => {
     rows.push([Markup.button.callback('➕ Add another channel', 'admin:history:add')]);
     rows.push([Markup.button.callback('🔄 Refresh sources', 'admin:history:sources'), Markup.button.callback('⬅️ History', 'admin:history')]);
     return ctx.reply(
-      '<b>SELECT CHANNELS TO INDEX</b>\\n\\nTap a channel to queue its full history. You can return here and select additional channels; active jobs are not duplicated.',
+      '<b>SELECT CHANNELS TO INDEX</b>\n\nTap a channel to queue its full history. You can return here and select additional channels; active jobs are not duplicated.',
       { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) },
     );
   });
@@ -1793,7 +1793,7 @@ deliveryBot?.command('start', async (ctx) => {
       await ctx.answerCbQuery(result.alreadyQueued ? 'Already queued or running.' : 'Channel queued.');
       await ctx.reply(
         (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Channel queued for full-history indexing.') +
-        '\\n\\n📡 <b>' + label + '</b>\\n🆔 Job: <code>#' + result.jobId + '</code>',
+        '\n\n📡 <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>',
         { parse_mode: 'HTML' },
       );
       const sources = await listHistoricalSources(20);
@@ -1809,7 +1809,7 @@ deliveryBot?.command('start', async (ctx) => {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       await ctx.answerCbQuery('Could not queue channel.', { show_alert: true });
-      return ctx.reply('❌ <b>Historical indexing error</b>\\n' + escapeHtml(message), { parse_mode: 'HTML' });
+      return ctx.reply('❌ <b>Historical indexing error</b>\n' + escapeHtml(message), { parse_mode: 'HTML' });
     }
   });
 
@@ -1992,7 +1992,7 @@ deliveryBot?.command('start', async (ctx) => {
       const started = await restartDeliveryRuntime();
       const status = await getDeliveryBotDisplayStatus();
       if (!started || !status.label.startsWith('🟢')) {
-        await ctx.reply('⚠️ Delivery bot restart was not confirmed. ' + status.label + '\\n' + status.detail);
+        await ctx.reply('⚠️ Delivery bot restart was not confirmed. ' + status.label + '\n' + status.detail);
       } else {
         await ctx.reply('✅ Delivery bot restarted and health-checked successfully.');
       }
