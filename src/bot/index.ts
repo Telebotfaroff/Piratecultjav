@@ -1834,7 +1834,7 @@ deliveryBot?.command('start', async (ctx) => {
 
   controllerBot.action(/^admin:history:queue:([0-9a-f-]{36})$/i, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
-    await setAdminSession(ctx.from!.id, 'historical_source_add', 'awaiting_channel');
+    await setAdminSession(ctx.from!.id, 'historical_source_add', 'awaiting_channel', { sourceId: ctx.match[1] });
     await ctx.answerCbQuery('Forward a recent post from this channel.');
     return ctx.reply(
       '📡 <b>Forward a recent post</b> from the selected source channel. The post identifies the channel and starting message; older available posts will be forwarded into the dump channel.\n\nThe Admin Bot must be an administrator in the source and dump channels.',
@@ -4383,4 +4383,7 @@ export function getBotRuntimeStatus(): {
 }
 
 // The controller is the runtime's critical control plane. Delivery status is reported separately.
-export function isBotActive(): boolean { return isPollingActive || isWebhookActive; }
+export function isBotActive(): boolean { return isPollingActive || isWebhookActive; }      if (session.payload?.sourceId && String(session.payload.sourceId) !== String(origin.chat.id)) {
+        return ctx.reply('❌ This post is from a different channel. Please forward a post from the selected source channel.');
+      }
+
