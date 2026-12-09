@@ -90,7 +90,7 @@ export function validateConfig(): ConfigValidationResult {
     warnings.push('DUMP_CHAT_ID (Defaulting to -1004426377644)');
   }
   if (!isAdminApiKeyValid(config.adminApiKey)) {
-    missing.push('ADMIN_API_KEY (must be at least 32 characters and not the example placeholder)');
+    warnings.push('ADMIN_API_KEY (optional; Telegram-issued one-time tokens are used for website admin login)');
   }
 
   return {
