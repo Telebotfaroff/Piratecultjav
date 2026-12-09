@@ -72,12 +72,12 @@ export default function AdminDashboard() {
     setDeliveryActiveId(data.activeId || null);
   }, []);
 
-  const loadCatalog = useCallback(async (query = catalogQuery, status = catalogStatus) => {
+  const loadCatalog = useCallback(async (query = '', status = 'all') => {
     const params = new URLSearchParams({ q: query, status, limit: '40', offset: '0' });
     const data = await request('/api/admin/catalog?' + params.toString());
     setCatalogVideos(data.videos || []);
     setCatalogTotal(Number(data.total || 0));
-  }, [catalogQuery, catalogStatus]);
+  }, []);
 
   const loadTab = useCallback(async (selected: Tab) => {
     setError('');
@@ -263,7 +263,7 @@ export default function AdminDashboard() {
         body: JSON.stringify({ title: editTitle, description: editDescription }),
       });
       setEditingVideo(null);
-      await loadCatalog();
+      await loadCatalog(catalogQuery, catalogStatus);
       setNotice('Catalogue metadata updated.');
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not update video'); }
     finally { setBusy(false); }
@@ -276,7 +276,7 @@ export default function AdminDashboard() {
       await request('/api/admin/catalog/' + encodeURIComponent(video.id), {
         method: 'PATCH', body: JSON.stringify({ status }),
       });
-      await loadCatalog();
+      await loadCatalog(catalogQuery, catalogStatus);
       setNotice(status === 'available' ? 'Video published to the public catalogue.' : 'Video hidden from the public catalogue.');
     } catch (err) { setError(err instanceof Error ? err.message : 'Could not change video visibility'); }
     finally { setBusy(false); }
