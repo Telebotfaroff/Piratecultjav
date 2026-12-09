@@ -3,7 +3,7 @@ import express from 'express';
 import { createApp } from './src/app.ts';
 import { config } from './src/config.ts';
 import { indexerWorker } from './src/workers/indexer.ts';
-import { startBotPolling, stopBotRuntime } from './src/bot/index.ts';
+import { startBotPolling, stopBotRuntime, getControllerBot } from './src/bot/index.ts';
 import { runDatabaseMigrations } from './src/database/migrate.ts';
 import { historicalIndexerProcess } from './src/workers/historicalIndexerProcess.ts';
 
@@ -18,6 +18,8 @@ async function startServer() {
     try {
       const active = await startBotPolling();
       if (active) {
+        const controller = getControllerBot();
+        historicalIndexerProcess.start(controller?.telegram.token, config.dumpChatId);
         pollingRecoveryDelayMs = 30_000;
         if (pollingRecoveryTimer) clearTimeout(pollingRecoveryTimer);
         pollingRecoveryTimer = null;
@@ -96,8 +98,7 @@ async function startServer() {
 
   // Start background services
   indexerWorker.start();
-  // The optional Pyrogram worker runs as a supervised child process in this same Render service.
-  historicalIndexerProcess.start();
+  // The Bot API historical worker starts after the controller bot is online, using its active token.
   
   const httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`[PiratecultJAV] Server running on http://0.0.0.0:${port}`);
