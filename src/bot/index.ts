@@ -3657,7 +3657,7 @@ deliveryBot?.command('start', async (ctx) => {
         const label = escapeHtml(result.source.title || result.source.source_username || result.source.source_chat_id);
         await ctx.reply(
           (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Bot API historical forwarding job queued.') +
-          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📍 Starting message: <code>' + origin.message_id + '</code>\n📦 Destination: <b>Existing dump channel</b>\n\nThe worker will walk backwards through available message IDs and forward each available post.',
+          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📍 Starting message: <code>' + origin.message_id + '</code>\n📦 Destination: <b>Existing dump channel</b>\n\nThe worker will scan available message IDs from oldest to the forwarded post and preserve the channel's original order.',
           { parse_mode: 'HTML' },
         );
         return showHistoricalIndexer(ctx, false);
