@@ -23,6 +23,7 @@ import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePre
 import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
 import { registerTelegramErrorHandler } from './middleware/errorHandler.ts';
 import { registerUserTrackingMiddleware } from './middleware/userTracking.ts';
+import { issueAdminWebLoginToken } from '../services/adminWebAuth.ts';
 
 let controllerBotInstance: Telegraf | null = null;
 let deliveryBotInstance: Telegraf | null = null;
@@ -194,6 +195,73 @@ function setupBots(controllerBot: Telegraf, deliveryBot: Telegraf | null): void 
   installMessageDeleteTimer(controllerBot);
   registerTelegramErrorHandler(controllerBot);
   registerUserTrackingMiddleware(controllerBot);
+
+  // The controller is the private Admin Bot; its command set is intentionally separate
+  // from the public Delivery Bot command set below.
+  controllerBot.command('start', async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) {
+      return ctx.reply('This is the PiratecultJAV administration bot. Access is restricted.');
+    }
+    return ctx.reply(
+      '🛠 <b>PiratecultJAV Admin Bot</b>\\n\\n' +
+      'Use /webadmin to generate a one-time website dashboard login token.\\n' +
+      'Use /admin or /settings to open Telegram administration.',
+      { parse_mode: 'HTML' },
+    );
+  });
+
+  controllerBot.command('webadmin', async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
+    if (ctx.chat.type !== 'private') {
+      return ctx.reply('For security, generate website login tokens only in a private chat with the Admin Bot.');
+    }
+
+    try {
+      const issued = await issueAdminWebLoginToken(ctx.from!.id);
+      const baseUrl = (
+        process.env.PUBLIC_APP_URL ||
+        process.env.RENDER_EXTERNAL_URL ||
+        (process.env.RENDER_EXTERNAL_HOSTNAME ? 'https://' + process.env.RENDER_EXTERNAL_HOSTNAME : 'https://piratecultjav.onrender.com')
+      ).replace(/\\/$/, '');
+      const loginUrl = baseUrl + '/admin';
+      return ctx.reply(
+        '🔐 <b>Website Admin Login</b>\\n\\n' +
+        '1. Open: <a href="' + escapeHtml(loginUrl) + '">Admin Dashboard</a>\\n' +
+        '2. Copy and paste this one-time token into the login page.\\n\\n' +
+        '<code>' + escapeHtml(issued.token) + '</code>\\n\\n' +
+        '⏳ Expires in 5 minutes. The token can be used once only.\\n' +
+        'After login, your browser session remains active for up to 12 hours.',
+        { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
+      );
+    } catch (err) {
+      console.error('[AdminAuth] Could not issue website login token:', err);
+      return ctx.reply('❌ Could not generate a login token. Please try again shortly.');
+    }
+  });
+
+  void controllerBot.telegram.setMyCommands([
+    { command: 'start', description: 'Open Admin Bot help' },
+    { command: 'webadmin', description: 'Generate website dashboard login token' },
+    { command: 'admin', description: 'Open Telegram admin controls' },
+    { command: 'settings', description: 'Open administration settings' },
+    { command: 'stats', description: 'View users, catalog and job statistics' },
+    { command: 'analytics', description: 'View delivery analytics' },
+    { command: 'jobs', description: 'View recent indexing jobs' },
+    { command: 'history', description: 'Manage historical indexing' },
+  ]).catch(err => console.warn('[AdminBot] Could not publish command menu:', err));
+
+  if (deliveryBot) {
+    void deliveryBot.telegram.setMyCommands([
+      { command: 'start', description: 'Start the bot or get a video' },
+      { command: 'help', description: 'Show help and commands' },
+      { command: 'premium', description: 'View premium plans' },
+      { command: 'promo', description: 'Redeem a promo code' },
+      { command: 'referral', description: 'View your referral link' },
+      { command: 'dashboard', description: 'View your account dashboard' },
+      { command: 'plan', description: 'View your current plan' },
+      { command: 'leaderboard', description: 'View referral leaderboard' },
+    ]).catch(err => console.warn('[DeliveryBot] Could not publish command menu:', err));
+  }
 
   // Let an admin opt a requester into a one-time alert when a matching catalog item appears.
   controllerBot.action(/^notfound:watch:([a-f0-9]+)$/, async (ctx) => {
