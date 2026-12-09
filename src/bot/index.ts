@@ -35,6 +35,7 @@ let deliveryRecoveryTimer: ReturnType<typeof setTimeout> | null = null;
 let deliveryRecoveryDelayMs = 15_000;
 let deliveryStartInProgress = false;
 let configuredDeliveryToken = '';
+let runtimeDeliveryToken = '';
 let activeTransportMode: 'webhook' | 'polling' | 'offline' = 'offline';
 let webhookApp: Express | null = null;
 let webhookRouteRegistered = false;
@@ -136,29 +137,48 @@ let deliveryRestartPromise: Promise<boolean> | null = null;
 async function restartDeliveryRuntime(): Promise<boolean> {
   if (deliveryRestartPromise) return deliveryRestartPromise;
   deliveryRestartPromise = (async () => {
-    if (!configuredDeliveryToken) {
-      try { configuredDeliveryToken = await getSetting<string>('delivery_bot_token', ''); } catch {}
-    }
-    if (!configuredDeliveryToken) {
-      isDeliveryBotConfigured = false;
-      isDeliveryBotActive = false;
+    // Always reload the selected token: dashboard/Telegram manager changes are persisted
+    // before this restart is requested.
+    try { configuredDeliveryToken = await getSetting<string>('delivery_bot_token', ''); }
+    catch (error) {
+      console.error('[DeliveryBot] Could not reload selected bot configuration:', error);
       return false;
     }
-    isDeliveryBotConfigured = true;
-
-    // Restart only the delivery bot. Never relaunch the controller poller here:
-    // doing so can create overlapping getUpdates requests and Telegram 409 conflicts.
     if (deliveryRecoveryTimer) { clearTimeout(deliveryRecoveryTimer); deliveryRecoveryTimer = null; }
-    const bot = deliveryBotInstance;
-    if (bot) {
-      try { bot.stop('Manual delivery bot restart'); } catch {}
+    isDeliveryBotConfigured = Boolean(configuredDeliveryToken);
+
+    const previousBot = deliveryBotInstance;
+    const previousToken = runtimeDeliveryToken;
+    if (previousBot) {
+      try { previousBot.stop('Manual delivery bot restart'); } catch {}
     }
     isDeliveryBotActive = false;
 
+    if (!configuredDeliveryToken) {
+      deliveryBotInstance = null;
+      runtimeDeliveryToken = '';
+      cachedBotUsername = null;
+      return true;
+    }
+
+    // When the token changes, carry over the already-registered delivery middleware
+    // to a fresh Telegraf instance. The controller bot is never stopped or relaunched.
+    if (previousBot && previousToken !== configuredDeliveryToken) {
+      const replacement = new Telegraf(configuredDeliveryToken);
+      replacement.use(previousBot.middleware());
+      deliveryBotInstance = replacement;
+      runtimeDeliveryToken = configuredDeliveryToken;
+      cachedBotUsername = null;
+    } else if (!previousBot) {
+      console.error('[DeliveryBot] No delivery middleware is registered yet; restart the service once to initialize the first delivery bot.');
+      return false;
+    }
+
+    const target = deliveryBotInstance;
+    if (!target) return false;
+
     if (activeTransportMode === 'webhook' && webhookApp && config.webhookUrl && config.webhookSecret) {
       try {
-        const target = bot || new Telegraf(configuredDeliveryToken);
-        deliveryBotInstance = target;
         await target.telegram.getMe();
         await target.telegram.setWebhook(`${config.webhookUrl}${config.webhookPath}`, {
           secret_token: config.webhookSecret,
@@ -171,12 +191,6 @@ async function restartDeliveryRuntime(): Promise<boolean> {
         isDeliveryBotActive = false;
         return false;
       }
-    }
-
-    // Keep the existing Telegraf instance and its registered delivery handlers.
-    if (!deliveryBotInstance) {
-      console.error('[DeliveryBot] Cannot restart: delivery bot instance is missing; a full service restart is required to rebuild handlers safely.');
-      return false;
     }
     return startDeliveryBotWithRecovery();
   })().finally(() => { deliveryRestartPromise = null; });
@@ -4067,6 +4081,10 @@ export function getDeliveryBot(): Telegraf | null {
   return deliveryBotInstance;
 }
 
+export async function restartDeliveryBotRuntime(): Promise<boolean> {
+  return restartDeliveryRuntime();
+}
+
 async function startRuntimeHealthMonitor(): Promise<void> {} // Disabled complex health check for dual bots. Can be improved later.
 
 function scheduleDeliveryBotRecovery(): void {
@@ -4219,6 +4237,7 @@ export async function startBotPolling(): Promise<boolean> {
     try {
       controllerBotInstance = new Telegraf(controllerToken);
       deliveryBotInstance = deliveryToken ? new Telegraf(deliveryToken) : null;
+      runtimeDeliveryToken = deliveryToken;
       if (!deliveryBotInstance) {
         console.warn('[TelegramBot] No delivery bot token configured. Public commands will be unavailable.');
       }
