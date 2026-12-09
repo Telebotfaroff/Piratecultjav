@@ -201,3 +201,97 @@ export async function enqueueHistoricalSource(input: string, requestedBy: number
   if (jobError) throw new Error(`Failed creating historical indexing job: ${jobError.message}`);
   return { source, jobId: Number(job.id), alreadyQueued: false };
 }
+
+
+/**
+ * Queue a Bot API historical import from a channel post explicitly forwarded
+ * by an administrator. The anchor message is included; the worker walks IDs
+ * backwards from this message and forwards available posts to the dump channel.
+ */
+export async function enqueueForwardedHistoricalSource(input: {
+  sourceChatId: string;
+  sourceUsername?: string | null;
+  title?: string | null;
+  latestMessageId: number;
+  requestedBy: number;
+}): Promise<{ source: HistoricalSource; jobId: number; alreadyQueued: boolean }> {
+  const sourceChatId = String(input.sourceChatId).trim();
+  const latestMessageId = Number(input.latestMessageId);
+  if (!/^-100\\d{5,}$/.test(sourceChatId)) {
+    throw new Error('The forwarded post did not contain a valid channel ID.');
+  }
+  if (!Number.isSafeInteger(latestMessageId) || latestMessageId < 1) {
+    throw new Error('The forwarded post did not contain a valid message ID.');
+  }
+
+  const supabase = getSupabase();
+  const { data: existing, error: lookupError } = await supabase
+    .from('index_sources')
+    .select('id, source_chat_id, source_username, title, is_active')
+    .eq('source_chat_id', sourceChatId)
+    .maybeSingle();
+  if (lookupError) throw new Error(`Failed checking source channel: ${lookupError.message}`);
+
+  let source = existing as HistoricalSource | null;
+  if (!source) {
+    const { data, error } = await supabase
+      .from('index_sources')
+      .insert({
+        source_chat_id: sourceChatId,
+        source_username: input.sourceUsername || null,
+        title: input.title || input.sourceUsername || sourceChatId,
+        is_active: true,
+        media_mode: 'all',
+        created_by: input.requestedBy,
+      })
+      .select('id, source_chat_id, source_username, title, is_active')
+      .single();
+    if (error) throw new Error(`Failed adding forwarded source: ${error.message}`);
+    source = data as HistoricalSource;
+  } else {
+    const { error } = await supabase
+      .from('index_sources')
+      .update({
+        is_active: true,
+        source_username: input.sourceUsername || source.source_username,
+        title: input.title || source.title,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', source.id);
+    if (error) throw new Error(`Failed updating source channel: ${error.message}`);
+    source = {
+      ...source,
+      is_active: true,
+      source_username: input.sourceUsername || source.source_username,
+      title: input.title || source.title,
+    };
+  }
+
+  const { data: activeJob, error: activeError } = await supabase
+    .from('historical_index_jobs')
+    .select('id')
+    .eq('source_id', source.id)
+    .in('status', ['queued', 'running', 'paused'])
+    .order('created_at', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  if (activeError) throw new Error(`Failed checking active channel jobs: ${activeError.message}`);
+  if (activeJob) return { source, jobId: Number(activeJob.id), alreadyQueued: true };
+
+  const { data: job, error: jobError } = await supabase
+    .from('historical_index_jobs')
+    .insert({
+      source_id: source.id,
+      source_chat_id: sourceChatId,
+      status: 'queued',
+      media_mode: 'all',
+      start_message_id: null,
+      end_message_id: latestMessageId,
+      last_processed_message_id: 0,
+      requested_by: input.requestedBy,
+    })
+    .select('id')
+    .single();
+  if (jobError) throw new Error(`Failed creating forwarded historical job: ${jobError.message}`);
+  return { source, jobId: Number(job.id), alreadyQueued: false };
+}
