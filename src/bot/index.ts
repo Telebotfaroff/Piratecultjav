@@ -3645,6 +3645,9 @@ deliveryBot?.command('start', async (ctx) => {
           { parse_mode: 'HTML' },
         );
       }
+      if (session.payload?.sourceId && String(session.payload.sourceId) !== String(origin.chat.id)) {
+        return ctx.reply('❌ This post is from a different channel. Please forward a post from the selected source channel.');
+      }
       try {
         const result = await enqueueForwardedHistoricalSource({
           sourceChatId: String(origin.chat.id),
@@ -4383,7 +4386,5 @@ export function getBotRuntimeStatus(): {
 }
 
 // The controller is the runtime's critical control plane. Delivery status is reported separately.
-export function isBotActive(): boolean { return isPollingActive || isWebhookActive; }      if (session.payload?.sourceId && String(session.payload.sourceId) !== String(origin.chat.id)) {
-        return ctx.reply('❌ This post is from a different channel. Please forward a post from the selected source channel.');
-      }
+export function isBotActive(): boolean { return isPollingActive || isWebhookActive; }
 
