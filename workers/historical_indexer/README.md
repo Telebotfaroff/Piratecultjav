@@ -1,45 +1,44 @@
-# Historical Indexer Worker
+# Historical Indexer Worker (Telegram Bot API)
 
-This worker scans historical Telegram channel messages using a dedicated Pyrogram user session. In the Render deployment it runs as an optional, supervised child process inside the same application container as the website and Telegraf bots.
+This worker imports channel history using the same Telegram Bot API controller bot used by the Admin Bot. It does not use Pyrogram, a Telegram user account, phone login, API ID/hash, or a session string.
 
 ## Required environment
 
 - `DATABASE_URL`: PostgreSQL connection string for the existing Supabase database.
-- `API_ID` and `API_HASH`: Telegram application credentials from my.telegram.org.
-- `SESSION_ENCRYPTION_KEY` (required): Fernet URL-safe base64 key used to encrypt the Pyrogram session at rest. It also derives the AES-GCM key used for short-lived login requests.
-- `PYROGRAM_SESSION_STRING` (optional fallback): existing Pyrogram session string. A session saved in Supabase takes priority so an admin can rotate accounts.
-- The encrypted login-request processor and session persistence are implemented. The controller-bot phone/code/2FA prompt wiring is still pending, so do not expect the interactive login button to be available yet.
-- `INDEXER_WORKER_ID` (optional): stable worker label for lease ownership.
+- `HISTORICAL_INDEXER_ENABLED=true`: enables the supervised worker.
+- `DUMP_CHAT_ID`: the existing dump channel configured for the application. The worker receives this value from the Node.js application automatically.
+- The active controller bot token is passed to the worker by the application at runtime; it is not added to a separate environment variable manually.
+- `ADMIN_IDS`: existing comma-separated Telegram admin IDs, used for completion/failure notifications.
+- `INDEXER_WORKER_ID` (optional): worker label.
 - `POLL_INTERVAL_SECONDS` (optional, default 5).
-- `BATCH_SIZE` (optional, default 50).
-- `ADMIN_IDS` (existing application setting): comma-separated Telegram admin user IDs. Used automatically as historical indexer failure-notification recipients.
-- `HISTORICAL_INDEXER_NOTIFY_CHAT_IDS` (optional): overrides `ADMIN_IDS` when a separate notification recipient list is needed. Each recipient must have started a private chat with the Pyrogram account, or the account must be able to message the destination.
+- `BATCH_SIZE` (optional, default 50, maximum 100).
 
-The worker never accepts a plaintext session string from command-line arguments and never logs decrypted session material. The controller/admin API must encrypt the session with the same Fernet key before storing it.
+No `API_ID`, `API_HASH`, `SESSION_ENCRYPTION_KEY`, `PYROGRAM_SESSION_STRING`, or Telegram user session is required.
 
-## Enable in the single Render service
+## Setup
 
-Set `HISTORICAL_INDEXER_ENABLED=true` after `DATABASE_URL`, `API_ID`, `API_HASH`, and `SESSION_ENCRYPTION_KEY` are configured. The worker can start before a user session exists and wait for encrypted login requests; scanning itself remains controlled by the `historical_indexer_enabled` database setting. The Docker image installs these Python dependencies; the Node.js server supervises the worker and restarts it with backoff.
+1. Keep the existing `DUMP_CHAT_ID`; this is also the historical import destination.
+2. Add the Admin Bot as an administrator in each source channel. It must be able to access channel posts.
+3. Ensure the Admin Bot can post in the dump channel.
+4. Set `HISTORICAL_INDEXER_ENABLED=true` in Render.
+5. Deploy the V2 branch and open `/history` in the Admin Bot.
+6. Choose **Add Historical Source**, then forward a recent post directly from the source channel.
 
-## Run locally
-
-```bash
-python -m venv .venv
-. .venv/bin/activate
-pip install -r workers/historical_indexer/requirements.txt
-python -m workers.historical_indexer.main
-```
+The forwarded post provides the source channel ID and the newest message ID to scan. The worker starts at that message ID and moves backwards through message IDs, forwarding every available post into the existing dump channel. Telegram's Bot API does not expose a channel-history listing endpoint, so the worker probes IDs in bounded batches; deleted, inaccessible, or non-forwardable IDs are skipped.
 
 ## Job behaviour
 
-- Default mode is `all`; supported media includes photo, video, document, animation, audio, voice, video note, and sticker.
-- Messages are scanned newest-to-oldest. The job checkpoint stores the last committed message ID; resuming uses that ID as an exclusive cursor.
-- Message identity is `(source_chat_id, source_message_id)`, so retries do not create duplicate source records.
-- Progress and checkpoints are committed in batches. Batch size and queue polling interval can be adjusted at runtime from indexer settings.
-- Failed jobs retry automatically with capped exponential backoff and stop after the configured attempt limit.
-- Active sources are automatically rescanned at the configured interval (daily by default); successful scans update the last-scan timestamp.
-- Captions with `Part 1/2`, `CD1/CD2`, `Disc 1/2`, and similar markers are assigned a shared multipart group key and recorded in `media_part_groups`.
-- Pause/cancel requests are checked between batches.
-- Fatal job errors are saved in `historical_index_jobs.error`, mark the job as `failed`, and trigger a best-effort Telegram notification when `HISTORICAL_INDEXER_NOTIFY_CHAT_IDS` is configured.
+- Uses Bot API `forwardMessages` batches (up to 100 IDs per request).
+- Includes the forwarded anchor post in the import.
+- Forwards all available post types, including text and media.
+- Saves media metadata and bot-scoped file IDs to `media_source_refs` and `media_bot_refs`.
+- Uses the existing job leases, checkpoints, pause/resume controls, retry policy, and source/message uniqueness.
+- Progress is checkpointed after each batch; an interrupted batch can be retried.
+- The worker does not auto-discover new posts for old sources. To start a fresh scan, forward a newer post from that source again after the previous job completes.
 
-The account must already be able to access each configured source channel. This worker only indexes message metadata and Telegram source references; it does not download media files.
+## Important limitations
+
+- Telegram Bot API cannot enumerate channel history. Message IDs are probed backwards from the forwarded anchor.
+- The bot must have channel access; add it as an administrator in the source channel and the dump channel.
+- Protected-content posts and posts Telegram does not permit forwarding cannot be copied; the worker skips unavailable IDs or reports channel-level permission errors.
+- Telegram's Bot API rate limits still apply; batches are paced conservatively and 429 retry delays are respected.
