@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ArrowLeft, ChevronLeft, ChevronRight, Film, Image as ImageIcon, Search, X } from 'lucide-react';
+import AdminDashboard from './AdminDashboard.tsx';
 
 interface VideoMetadata {
   duration?: string | null;
@@ -673,6 +674,8 @@ export default function App() {
     setCurrentPath(window.location.pathname);
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, []);
+
+  if (currentPath === '/admin' || currentPath.startsWith('/admin/')) return <AdminDashboard />;
 
   const detailMatch = currentPath.match(/^\/video\/([^/]+)\/?$/);
   if (detailMatch) {
