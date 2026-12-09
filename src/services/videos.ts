@@ -93,17 +93,6 @@ export async function searchAdminVideos(
   return { videos: (data as VideoRecord[]) || [], total: count || 0 };
 }
 
-export async function getVideoByCode(code: string): Promise<VideoRecord | null> {');
-    dbQuery = dbQuery.or('code.ilike.%' + searchTerm + '%,title.ilike.%' + searchTerm + '%,description.ilike.%' + searchTerm + '%');
-  }
-
-  const { data, count, error } = await dbQuery
-    .order('created_at', { ascending: false })
-    .range(safeOffset, safeOffset + safeLimit - 1);
-  if (error) throw new Error('Database error searching admin catalog: ' + error.message);
-  return { videos: (data as VideoRecord[]) || [], total: count || 0 };
-}
-
 export async function getVideoByCode(code: string): Promise<VideoRecord | null> {
   const supabase = getSupabase();
   const norm = normalizeCode(code) || code.trim().toUpperCase();
