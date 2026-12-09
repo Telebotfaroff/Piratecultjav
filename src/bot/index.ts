@@ -4168,6 +4168,7 @@ export async function startBotWebhook(app: Express): Promise<boolean> {
     controllerBotInstance = new Telegraf(controllerToken);
     const deliveryToken = await getSetting<string>('delivery_bot_token', '');
     configuredDeliveryToken = deliveryToken;
+    runtimeDeliveryToken = deliveryToken;
     isDeliveryBotConfigured = Boolean(deliveryToken);
     deliveryBotInstance = deliveryToken ? new Telegraf(deliveryToken) : null;
     if (!deliveryBotInstance) {
