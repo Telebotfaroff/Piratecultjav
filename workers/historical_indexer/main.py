@@ -7,30 +7,17 @@ import os
 import re
 import signal
 import socket
+import time
+import urllib.error
+import urllib.request
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any
 
 import asyncpg
-from cryptography.fernet import Fernet
-from pyrogram import Client
-from pyrogram.types import Message
-try:
-    from .telegram_auth import TelegramAuthManager
-except ImportError:
-    from telegram_auth import TelegramAuthManager
 
 LOG = logging.getLogger("piratecult.historical_indexer")
-MEDIA_ATTRIBUTES = {
-    "photo": "photo",
-    "video": "video",
-    "document": "document",
-    "animation": "animation",
-    "audio": "audio",
-    "voice": "voice",
-    "video_note": "video_note",
-    "sticker": "sticker",
-}
+MEDIA_KEYS = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
 CODE_PATTERN = re.compile(r"\b(?:FC2[-_]?\d{5,8}|[A-Z]{2,6}[-_]?\d{2,5})\b", re.IGNORECASE)
 PART_PATTERN = re.compile(r"\b(?:part|pt|cd|disc|disk)\s*[-_.#]?\s*(\d{1,2})(?:\s*(?:of|/)\s*(\d{1,2}))?\b", re.IGNORECASE)
 
@@ -42,132 +29,118 @@ def required_env(name: str) -> str:
     return value
 
 
-def resolve_session_string(environ: Mapping[str, str], encrypted_value: str | None) -> tuple[str, str]:
-    """Prefer the database session so an admin can rotate the connected account."""
-    encryption_key = environ.get("SESSION_ENCRYPTION_KEY", "").strip()
-    if encrypted_value:
-        if not encryption_key:
-            raise RuntimeError("Missing SESSION_ENCRYPTION_KEY for the encrypted Supabase Pyrogram session.")
-        try:
-            decrypted = Fernet(encryption_key.encode()).decrypt(encrypted_value.encode()).decode()
-        except Exception as exc:
-            raise RuntimeError("Could not decrypt the configured Supabase Pyrogram session.") from exc
-        return decrypted, "supabase"
-    session_string = environ.get("PYROGRAM_SESSION_STRING", "").strip()
-    return (session_string, "environment") if session_string else ("", "awaiting_admin_login")
-
-
-def json_list(value: Any, fallback: list[str]) -> list[str]:
-    if isinstance(value, list):
-        return [str(item) for item in value]
-    if isinstance(value, str):
-        try:
-            decoded = json.loads(value)
-            if isinstance(decoded, list):
-                return [str(item) for item in decoded]
-        except json.JSONDecodeError:
-            pass
-    return fallback
-
-
-def as_utc_datetime(value: datetime | None) -> datetime | None:
-    """Return a timezone-aware UTC datetime for Telegram and PostgreSQL comparisons."""
-    if value is None:
+def unix_datetime(value: Any) -> datetime | None:
+    if not isinstance(value, (int, float)):
         return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+    return datetime.fromtimestamp(value, tz=timezone.utc)
 
 
-def media_details(message: Message, allowed: set[str]) -> dict[str, Any] | None:
-    for media_type, attribute in MEDIA_ATTRIBUTES.items():
-        if media_type not in allowed:
-            continue
-        item = getattr(message, attribute, None)
+def media_payload(message: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
+    for key in MEDIA_KEYS:
+        item = message.get(key)
         if item is None:
             continue
-        caption = message.caption or message.text or ""
-        code_match = CODE_PATTERN.search(caption)
-        part_match = PART_PATTERN.search(caption)
-        part_number = int(part_match.group(1)) if part_match else None
-        part_total = int(part_match.group(2)) if part_match and part_match.group(2) else None
-        clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
-        part_group_key = (code_match.group(0).upper() if code_match else clean_title) if part_number else None
-        return {
-            "media_type": media_type,
-            "caption": caption[:20000] or None,
-            "code": code_match.group(0).upper() if code_match else None,
-            "part_group_key": part_group_key[:180] if part_group_key else None,
-            "part_number": part_number,
-            "part_total": part_total,
-            "file_unique_id": getattr(item, "file_unique_id", None),
-            "mime_type": getattr(item, "mime_type", None),
-            "file_size": getattr(item, "file_size", None),
-            "media_group_id": message.media_group_id,
-            "message_date": as_utc_datetime(message.date),
-            "metadata": {
-                "has_caption": bool(caption),
-                "message_id": message.id,
-                "chat_id": str(message.chat.id),
-            },
-        }
+        if key == "photo" and isinstance(item, list):
+            item = item[-1] if item else None
+        if isinstance(item, dict):
+            return key, item
     return None
+
+
+class BotApiError(RuntimeError):
+    def __init__(self, description: str, error_code: int = 0, retry_after: int = 0):
+        super().__init__(description)
+        self.error_code = error_code
+        self.retry_after = retry_after
 
 
 class HistoricalIndexer:
     def __init__(self) -> None:
-        self.worker_id = os.environ.get(
-            "INDEXER_WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}"
-        )
-        self.poll_interval = max(1, int(os.environ.get("POLL_INTERVAL_SECONDS", "5")))
-        self.batch_size = max(1, int(os.environ.get("BATCH_SIZE", "50")))
+        self.worker_id = os.environ.get("INDEXER_WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}")
+        self.poll_interval = max(2, int(os.environ.get("POLL_INTERVAL_SECONDS", "5")))
+        self.batch_size = min(max(int(os.environ.get("BATCH_SIZE", "50")), 1), 100)
         self.stop_event = asyncio.Event()
         self.pool: asyncpg.Pool | None = None
-        self.client: Client | None = None
-        self.auth_manager: TelegramAuthManager | None = None
+        self.bot_token = ""
+        self.bot_id = 0
+        self.bot_username = ""
+        self.dump_chat_id = ""
         self.last_settings_refresh = 0.0
-        self.last_auto_scan_check = 0.0
+        self.last_forward_at = 0.0
 
     async def start(self) -> None:
-        database_url = required_env("DATABASE_URL")
-        api_id = int(required_env("API_ID"))
-        api_hash = required_env("API_HASH")
         self.pool = await asyncpg.create_pool(
-            database_url,
+            required_env("DATABASE_URL"),
             min_size=1,
             max_size=4,
-            command_timeout=30,
+            command_timeout=45,
             ssl="require" if os.environ.get("DATABASE_SSL", "require").strip().lower() not in {"false", "disable", "disabled"} else False,
         )
-        self.auth_manager = TelegramAuthManager(api_id, api_hash, required_env("SESSION_ENCRYPTION_KEY"))
-        encrypted = await self.pool.fetchval(
-            "SELECT encrypted_value FROM public.private_runtime_secrets WHERE secret_name='pyrogram_session_string'"
+        self.bot_token = required_env("HISTORICAL_INDEXER_BOT_TOKEN")
+        self.dump_chat_id = required_env("DUMP_CHAT_ID")
+        me = await self.api_call("getMe", {})
+        self.bot_id = int(me["id"])
+        self.bot_username = str(me.get("username") or "")
+        LOG.info(
+            "Bot API historical indexer connected | bot_id=%s | username=@%s | dump_chat=%s",
+            self.bot_id, self.bot_username, self.dump_chat_id,
         )
-        session_string, session_source = resolve_session_string(os.environ, encrypted)
-        LOG.info("Pyrogram session source selected | source=%s", session_source)
-        if session_string:
-            self.client = Client("piratecult-historical-indexer", api_id=api_id, api_hash=api_hash,
-                                 session_string=session_string, no_updates=True)
-            del session_string
-            await self.client.start()
-            me = await self.client.get_me()
-            LOG.info("Pyrogram session connected | account_id=%s", me.id)
-        else:
-            LOG.info("No Telegram user session configured; waiting for admin login.")
+        # Validate destination permissions before accepting jobs.
+        await self.api_call("getChat", {"chat_id": self.dump_chat_id})
 
     async def stop(self) -> None:
         self.stop_event.set()
-        if self.client and self.client.is_connected:
-            await self.client.stop()
-        if self.auth_manager:
-            await self.auth_manager.stop()
         if self.pool:
             await self.pool.close()
+
+    def _api_request(self, method: str, payload: dict[str, Any]) -> Any:
+        url = f"https://api.telegram.org/bot{self.bot_token}/{method}"
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=60) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            try:
+                body = json.loads(exc.read().decode("utf-8"))
+            except Exception:
+                body = {"description": str(exc), "error_code": exc.code}
+        except Exception as exc:
+            raise RuntimeError(f"Telegram Bot API transport error: {exc}") from exc
+        if not body.get("ok"):
+            parameters = body.get("parameters") or {}
+            raise BotApiError(
+                str(body.get("description") or "Telegram Bot API request failed"),
+                int(body.get("error_code") or 0),
+                int(parameters.get("retry_after") or 0),
+            )
+        return body.get("result")
+
+    async def api_call(self, method: str, payload: dict[str, Any], retries: int = 5) -> Any:
+        for attempt in range(retries + 1):
+            try:
+                return await asyncio.to_thread(self._api_request, method, payload)
+            except BotApiError as exc:
+                if exc.retry_after:
+                    delay = min(max(exc.retry_after, 1), 120)
+                    LOG.warning("Telegram flood control | method=%s | retry_after=%ss", method, delay)
+                    await asyncio.sleep(delay + 1)
+                    continue
+                raise
+            except RuntimeError:
+                if attempt >= retries:
+                    raise
+                await asyncio.sleep(min(2 ** attempt, 20))
+        raise RuntimeError(f"Telegram Bot API request failed after retries: {method}")
 
     async def indexing_enabled(self) -> bool:
         assert self.pool
         value = await self.pool.fetchval(
-            "SELECT value FROM public.bot_settings WHERE key = 'historical_indexer_enabled'"
+            "SELECT value FROM public.bot_settings WHERE key='historical_indexer_enabled'"
         )
         if isinstance(value, str):
             return value.strip().lower() == "true"
@@ -180,39 +153,96 @@ class HistoricalIndexer:
                 return await connection.fetchrow(
                     """
                     WITH candidate AS (
-                      SELECT id
-                      FROM public.historical_index_jobs
+                      SELECT id FROM public.historical_index_jobs
                       WHERE (status='queued' AND (next_retry_at IS NULL OR next_retry_at<=NOW()))
                          OR (status='running' AND lease_expires_at<NOW())
                       ORDER BY created_at ASC
-                      FOR UPDATE SKIP LOCKED
-                      LIMIT 1
+                      FOR UPDATE SKIP LOCKED LIMIT 1
                     )
                     UPDATE public.historical_index_jobs AS job
-                    SET status = 'running',
-                        attempt_count = attempt_count + 1,
-                        next_retry_at = NULL,
-                        lease_owner = $1,
-                        lease_expires_at = NOW() + INTERVAL '3 minutes',
-                        heartbeat_at = NOW(),
-                        started_at = COALESCE(started_at, NOW()),
-                        updated_at = NOW()
-                    FROM candidate
-                    WHERE job.id = candidate.id
+                    SET status='running', attempt_count=attempt_count+1, next_retry_at=NULL,
+                        lease_owner=$1, lease_expires_at=NOW()+INTERVAL '3 minutes',
+                        heartbeat_at=NOW(), started_at=COALESCE(started_at,NOW()), updated_at=NOW()
+                    FROM candidate WHERE job.id=candidate.id
                     RETURNING job.*
                     """,
                     self.worker_id,
                 )
 
+    async def store_forwarded_media(self, source_chat_id: str, message: dict[str, Any]) -> None:
+        assert self.pool
+        origin = message.get("forward_origin") or {}
+        if origin.get("type") != "channel":
+            return
+        source_message_id = origin.get("message_id")
+        origin_chat = origin.get("chat") or {}
+        canonical_chat_id = str(origin_chat.get("id") or source_chat_id)
+        media = media_payload(message)
+        if not source_message_id or not media:
+            return
+        media_type, item = media
+        caption = str(message.get("caption") or message.get("text") or "")
+        code_match = CODE_PATTERN.search(caption)
+        part_match = PART_PATTERN.search(caption)
+        part_number = int(part_match.group(1)) if part_match else None
+        part_total = int(part_match.group(2)) if part_match and part_match.group(2) else None
+        clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
+        part_key = (code_match.group(0).upper() if code_match else clean_title) if part_number else None
+        metadata = {
+            "bot_api": True,
+            "source_message_id": int(source_message_id),
+            "dump_message_id": int(message["message_id"]),
+            "dump_chat_id": str(message.get("chat", {}).get("id") or self.dump_chat_id),
+            "source_channel_title": origin_chat.get("title"),
+            "source_channel_username": origin_chat.get("username"),
+        }
+        async with self.pool.acquire() as connection:
+            inserted = await connection.fetchval(
+                """
+                INSERT INTO public.media_source_refs (
+                  source_chat_id,source_message_id,media_type,code,caption,media_group_id,
+                  file_unique_id,mime_type,file_size,message_date,metadata,
+                  part_group_key,part_number,part_total
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
+                ON CONFLICT(source_chat_id,source_message_id) DO UPDATE SET
+                  metadata=EXCLUDED.metadata,updated_at=NOW()
+                RETURNING id
+                """,
+                canonical_chat_id, int(source_message_id), media_type,
+                code_match.group(0).upper() if code_match else None,
+                caption[:20000] or None, message.get("media_group_id"),
+                item.get("file_unique_id"), item.get("mime_type"), item.get("file_size"),
+                unix_datetime(origin.get("date")), json.dumps(metadata),
+                part_key[:180] if part_key else None, part_number, part_total,
+            )
+            if inserted:
+                await connection.execute(
+                    """
+                    INSERT INTO public.media_bot_refs
+                      (media_source_ref_id,bot_id,bot_username,bot_role,file_id,file_unique_id)
+                    VALUES($1,$2,$3,'controller',$4,$5)
+                    ON CONFLICT(media_source_ref_id,bot_id) DO UPDATE SET
+                      file_id=EXCLUDED.file_id,file_unique_id=EXCLUDED.file_unique_id,updated_at=NOW()
+                    """,
+                    inserted, self.bot_id, self.bot_username or None,
+                    item.get("file_id"), item.get("file_unique_id"),
+                )
+            if inserted and part_key:
+                await connection.execute(
+                    """
+                    INSERT INTO public.media_part_groups(source_chat_id,group_key,title,expected_parts,part_count,updated_at)
+                    VALUES($1,$2,$3,$4,1,NOW())
+                    ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
+                      expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
+                      part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
+                      updated_at=NOW()
+                    """,
+                    canonical_chat_id, part_key[:180], caption[:180] if caption else None, part_total,
+                )
+
     async def update_progress(
-        self,
-        job: asyncpg.Record,
-        last_message_id: int,
-        scanned: int,
-        indexed: int,
-        duplicates: int,
-        skipped: int,
-        failed: int,
+        self, job: asyncpg.Record, next_message_id: int,
+        scanned: int, forwarded: int, skipped: int, failed: int,
     ) -> str:
         assert self.pool
         async with self.pool.acquire() as connection:
@@ -220,244 +250,122 @@ class HistoricalIndexer:
                 state = await connection.fetchrow(
                     """
                     UPDATE public.historical_index_jobs
-                    SET last_processed_message_id = $2,
-                        scanned_count = scanned_count + $3,
-                        indexed_count = indexed_count + $4,
-                        duplicate_count = duplicate_count + $5,
-                        skipped_count = skipped_count + $6,
-                        failed_count = failed_count + $7,
-                        heartbeat_at = NOW(),
-                        lease_expires_at = NOW() + INTERVAL '3 minutes',
-                        updated_at = NOW()
-                    WHERE id = $1 AND lease_owner = $8
-                    RETURNING status, cancel_requested
+                    SET last_processed_message_id=$2,
+                        scanned_count=scanned_count+$3,
+                        indexed_count=indexed_count+$4,
+                        skipped_count=skipped_count+$5,
+                        failed_count=failed_count+$6,
+                        heartbeat_at=NOW(),lease_expires_at=NOW()+INTERVAL '3 minutes',
+                        updated_at=NOW()
+                    WHERE id=$1 AND lease_owner=$7
+                    RETURNING status,cancel_requested
                     """,
-                    job["id"], last_message_id, scanned, indexed, duplicates,
-                    skipped, failed, self.worker_id,
+                    job["id"], next_message_id, scanned, forwarded, skipped, failed, self.worker_id,
                 )
                 if not state:
                     return "lost"
                 await connection.execute(
                     """
-                    INSERT INTO public.historical_index_checkpoints
-                      (job_id, source_id, last_message_id, updated_at)
-                    VALUES ($1, $2, $3, NOW())
-                    ON CONFLICT (job_id) DO UPDATE
-                    SET last_message_id = EXCLUDED.last_message_id, updated_at = NOW()
+                    INSERT INTO public.historical_index_checkpoints(job_id,source_id,last_message_id,updated_at)
+                    VALUES($1,$2,$3,NOW())
+                    ON CONFLICT(job_id) DO UPDATE SET last_message_id=EXCLUDED.last_message_id,updated_at=NOW()
                     """,
-                    job["id"], job["source_id"], last_message_id,
+                    job["id"], job["source_id"], next_message_id,
                 )
                 await connection.execute(
-                    "UPDATE public.index_sources SET last_scanned_message_id=$2, updated_at=NOW() WHERE id=$1",
-                    job["source_id"], last_message_id,
+                    "UPDATE public.index_sources SET last_scanned_message_id=GREATEST(last_scanned_message_id,$2),updated_at=NOW() WHERE id=$1",
+                    job["source_id"], next_message_id,
                 )
                 if state["cancel_requested"]:
                     return "cancel"
                 return str(state["status"])
 
-    async def store_message(
-        self, source_chat_id: str, message: Message, allowed: set[str]
-    ) -> str:
-        assert self.pool
-        details = media_details(message, allowed)
-        if details is None:
-            return "skipped"
-        async with self.pool.acquire() as connection:
-            inserted = await connection.fetchval(
-                """
-                INSERT INTO public.media_source_refs (
-                  source_chat_id, source_message_id, media_type, code, caption,
-                  media_group_id, file_unique_id, mime_type, file_size,
-                  message_date, metadata, part_group_key, part_number, part_total
-                )
-                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
-                ON CONFLICT (source_chat_id, source_message_id) DO NOTHING
-                RETURNING id
-                """,
-                source_chat_id, message.id, details["media_type"],
-                details["code"], details["caption"], details["media_group_id"],
-                details["file_unique_id"], details["mime_type"], details["file_size"],
-                details["message_date"], json.dumps(details["metadata"]),
-                details["part_group_key"], details["part_number"], details["part_total"],
-            )
-            if inserted and details["part_group_key"]:
-                await connection.execute(
-                    """
-                    INSERT INTO public.media_part_groups(source_chat_id,group_key,title,expected_parts,part_count,updated_at)
-                    VALUES ($1,$2,$3,$4,1,NOW())
-                    ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
-                      expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
-                      part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
-                      updated_at=NOW()
-                    """,
-                    source_chat_id, details["part_group_key"],
-                    details["caption"][:180] if details["caption"] else None, details["part_total"],
-                )
-            return "indexed" if inserted else "duplicate"
-
-    async def resolve_peer_from_dialogs(self, peer_id: int):
-        assert self.client
-        async for dialog in self.client.get_dialogs():
-            chat = dialog.chat
-            if chat and int(chat.id) == peer_id:
-                return chat
-        return None
-
-    async def resolve_source_chat(self, source_chat_id: str):
-        assert self.client
-        raw_id = str(source_chat_id).strip()
-        if not raw_id.lstrip("-").isdigit():
-            return await self.client.get_chat(raw_id)
-        target_id = int(raw_id)
-        try:
-            return await self.client.get_chat(target_id)
-        except Exception as direct_error:
-            LOG.info("Source peer not cached; searching account dialogs | source=%s", raw_id)
-            chat = await self.resolve_peer_from_dialogs(target_id)
-            if chat:
-                return chat
-            raise ValueError(
-                f"Pyrogram account cannot access channel {raw_id}. "
-                "Join it using the account in PYROGRAM_SESSION_STRING, then open it once."
-            ) from direct_error
-
     async def process_job(self, job: asyncpg.Record) -> None:
-        assert self.client and self.pool
-        job_id = job["id"]
-        source_chat_id = job["source_chat_id"]
-        cursor = int(job["last_processed_message_id"] or 0)
-        if cursor == 0 and job["end_message_id"]:
-            cursor = int(job["end_message_id"]) + 1
-        scanned = indexed = duplicates = skipped = failed = pending = 0
-        last_message_id = cursor
+        assert self.pool
+        job_id = int(job["id"])
+        source_chat_id = str(job["source_chat_id"])
+        anchor = int(job["end_message_id"] or 0)
+        cursor = int(job["last_processed_message_id"] or 0) or anchor
+        if cursor < 1:
+            await self.fail_job(job_id, "This job has no forwarded channel post as its starting point. Re-add it by forwarding a recent post.")
+            return
 
+        LOG.info("Bot API historical job started | job_id=%s | source=%s | anchor=%s | dump=%s",
+                 job_id, source_chat_id, anchor, self.dump_chat_id)
         try:
-            source_chat = await self.resolve_source_chat(source_chat_id)
-            canonical_source_chat_id = str(source_chat.id)
-            # Screenshot indexing is handled exclusively by the Telegraf bot
-            # from screenshot-channel updates. The Pyrogram historical worker is
-            # reserved for dump/video history and must never create screenshot refs.
-            allowed = set(json_list(job["media_filters"], list(MEDIA_ATTRIBUTES)))
-            allowed.discard("photo")
-            if job["media_mode"] == "all":
-                allowed = set(MEDIA_ATTRIBUTES) - {"photo"}
-            LOG.info("Historical job started | job_id=%s | source=%s", job_id, source_chat_id)
-            async for message in self.client.get_chat_history(
-                source_chat.id, limit=0, offset_id=cursor
-            ):
-                if self.stop_event.is_set():
-                    # Release immediately; the uncommitted batch will safely replay from its checkpoint.
-                    await self.release_job(job_id)
-                    return
-                if job["start_message_id"] and message.id < job["start_message_id"]:
-                    break
-                if job["end_message_id"] and message.id > job["end_message_id"]:
-                    continue
-
-                message_date = as_utc_datetime(message.date)
-                start_date = as_utc_datetime(job["start_date"])
-                end_date = as_utc_datetime(job["end_date"])
-                if message_date is not None and start_date and message_date < start_date:
-                    break
-                if message_date is not None and end_date and message_date > end_date:
-                    last_message_id = message.id
-                    scanned += 1
-                    pending += 1
-                    continue
-
-                scanned += 1
-                last_message_id = message.id
+            # Validate access once. A bot must be a member/admin in the source channel.
+            await self.api_call("getChat", {"chat_id": source_chat_id})
+            while cursor >= 1 and not self.stop_event.is_set():
+                lower = max(1, cursor - self.batch_size + 1)
+                message_ids = list(range(lower, cursor + 1))
                 try:
-                    outcome = await self.store_message(canonical_source_chat_id, message, allowed)
-                    if outcome == "indexed":
-                        indexed += 1
-                    elif outcome == "duplicate":
-                        duplicates += 1
-                    else:
-                        skipped += 1
-                except Exception:
-                    failed += 1
-                    LOG.exception("Message indexing failed | job_id=%s | message_id=%s", job_id, message.id)
-
-                pending += 1
-                if pending >= self.batch_size:
-                    state = await self.update_progress(
-                        job, last_message_id, scanned, indexed, duplicates, skipped, failed
+                    forwarded = await self.api_call(
+                        "forwardMessages",
+                        {
+                            "chat_id": self.dump_chat_id,
+                            "from_chat_id": source_chat_id,
+                            "message_ids": message_ids,
+                            "disable_notification": True,
+                        },
                     )
-                    scanned = indexed = duplicates = skipped = failed = pending = 0
-                    if state == "cancel":
-                        await self.finish_job(job_id, "cancelled")
-                        return
-                    if state == "paused":
-                        await self.release_job(job_id)
-                        return
-                    if state != "running":
-                        return
+                except BotApiError as exc:
+                    description = str(exc).lower()
+                    if exc.error_code == 429:
+                        raise
+                    if exc.error_code == 400 and any(term in description for term in (
+                        "message to forward not found", "message can't be forwarded",
+                        "message_id_invalid", "message identifier is not specified",
+                    )):
+                        LOG.warning("Forward batch unavailable; skipping IDs %s..%s | %s", lower, cursor, exc)
+                        forwarded = []
+                    else:
+                        raise
 
-            if pending:
-                state = await self.update_progress(
-                    job, last_message_id, scanned, indexed, duplicates, skipped, failed
-                )
+                forwarded = forwarded if isinstance(forwarded, list) else []
+                for forwarded_message in forwarded:
+                    try:
+                        await self.store_forwarded_media(source_chat_id, forwarded_message)
+                    except Exception:
+                        LOG.exception("Could not store forwarded media metadata | job_id=%s | dump_message_id=%s",
+                                      job_id, forwarded_message.get("message_id"))
+
+                scanned = len(message_ids)
+                sent = len(forwarded)
+                skipped = max(0, scanned - sent)
+                next_cursor = lower - 1
+                state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0)
+                cursor = next_cursor
                 if state == "cancel":
                     await self.finish_job(job_id, "cancelled")
                     return
                 if state == "paused":
                     await self.release_job(job_id)
                     return
-                if state not in ("running",):
+                if state != "running":
                     return
 
-            await self.finish_job(job_id, "completed")
-            LOG.info("Historical job completed | job_id=%s", job_id)
-        except Exception as exc:
-            LOG.exception("Historical job failed | job_id=%s", job_id)
-            error_text = str(exc)[:2000]
-            await self.fail_job(job_id, error_text)
-            await self.notify_admins(
-                f"❌ Historical indexing failed\\nJob: #{job_id}\\nSource: {source_chat_id}\\nError: {error_text[:1200]}"
-            )
+                # Conservative pacing keeps the dump channel and Bot API under control.
+                await asyncio.sleep(1.0)
 
-    async def notify_admins(self, message: str) -> None:
-        if not self.client:
-            return
-        # Reuse the application's existing ADMIN_IDS by default.
-        # HISTORICAL_INDEXER_NOTIFY_CHAT_IDS can optionally override the recipients.
-        configured_ids = os.environ.get(
-            "HISTORICAL_INDEXER_NOTIFY_CHAT_IDS",
-            os.environ.get("ADMIN_IDS", ""),
-        )
-        chat_ids = [value.strip() for value in configured_ids.split(",") if value.strip()]
-        if not chat_ids:
-            LOG.warning("Historical failure notification skipped: HISTORICAL_INDEXER_NOTIFY_CHAT_IDS is empty")
-            return
-        for chat_id in chat_ids:
-            try:
-                target_id = int(chat_id)
-                try:
-                    target = await self.client.resolve_peer(target_id)
-                except Exception:
-                    target = await self.resolve_peer_from_dialogs(target_id)
-                    if target is None:
-                        raise ValueError(
-                            "Admin is not present in the Pyrogram account's dialogs. "
-                            "Open a private chat with the Pyrogram account first."
-                        )
-                await self.client.send_message(target, message, disable_web_page_preview=True)
-            except Exception:
-                LOG.exception(
-                    "Could not notify admin | chat_id=%s. The Pyrogram account must have an existing private chat with this admin.",
-                    chat_id,
-                )
+            if self.stop_event.is_set():
+                await self.release_job(job_id)
+                return
+            await self.finish_job(job_id, "completed")
+            LOG.info("Bot API historical job completed | job_id=%s", job_id)
+            await self.notify_admins(
+                f"✅ Historical forwarding completed\nJob: #{job_id}\nSource: {source_chat_id}\nForwarded: {job['indexed_count']}"
+            )
+        except Exception as exc:
+            LOG.exception("Bot API historical job failed | job_id=%s", job_id)
+            await self.fail_job(job_id, str(exc)[:2000])
+            await self.notify_admins(
+                f"❌ Historical forwarding failed\nJob: #{job_id}\nSource: {source_chat_id}\nError: {str(exc)[:900]}"
+            )
 
     async def release_job(self, job_id: int) -> None:
         assert self.pool
         await self.pool.execute(
-            """
-            UPDATE public.historical_index_jobs
-            SET lease_owner = NULL, lease_expires_at = NULL, heartbeat_at = NOW(),
-                updated_at = NOW()
-            WHERE id = $1 AND lease_owner = $2
-            """,
+            "UPDATE public.historical_index_jobs SET lease_owner=NULL,lease_expires_at=NULL,heartbeat_at=NOW(),updated_at=NOW() WHERE id=$1 AND lease_owner=$2",
             job_id, self.worker_id,
         )
 
@@ -466,9 +374,8 @@ class HistoricalIndexer:
         await self.pool.execute(
             """
             UPDATE public.historical_index_jobs
-            SET status = $2, lease_owner = NULL, lease_expires_at = NULL,
-                finished_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND lease_owner = $3
+            SET status=$2,lease_owner=NULL,lease_expires_at=NULL,finished_at=NOW(),updated_at=NOW()
+            WHERE id=$1 AND lease_owner=$3
             """,
             job_id, status, self.worker_id,
         )
@@ -483,67 +390,59 @@ class HistoricalIndexer:
         await self.pool.execute(
             """
             UPDATE public.historical_index_jobs
-            SET status = CASE WHEN attempt_count < max_attempts THEN 'queued' ELSE 'failed' END,
-                error = $2, lease_owner = NULL, lease_expires_at = NULL,
-                next_retry_at = CASE WHEN attempt_count < max_attempts
-                  THEN NOW() + make_interval(secs => LEAST(300,15*power(2,GREATEST(attempt_count-1,0)))::integer)
+            SET status=CASE WHEN attempt_count<max_attempts THEN 'queued' ELSE 'failed' END,
+                error=$2,lease_owner=NULL,lease_expires_at=NULL,
+                next_retry_at=CASE WHEN attempt_count<max_attempts
+                  THEN NOW()+make_interval(secs=>LEAST(300,15*power(2,GREATEST(attempt_count-1,0)))::integer)
                   ELSE NULL END,
-                finished_at = CASE WHEN attempt_count < max_attempts THEN NULL ELSE NOW() END,
-                updated_at = NOW()
-            WHERE id = $1 AND lease_owner = $3
+                finished_at=CASE WHEN attempt_count<max_attempts THEN NULL ELSE NOW() END,
+                updated_at=NOW()
+            WHERE id=$1 AND lease_owner=$3
             """,
             job_id, error, self.worker_id,
         )
 
+    async def notify_admins(self, message: str) -> None:
+        recipients = os.environ.get("ADMIN_IDS", "").split(",")
+        for recipient in recipients:
+            chat_id = recipient.strip()
+            if not chat_id:
+                continue
+            try:
+                await self.api_call("sendMessage", {
+                    "chat_id": chat_id,
+                    "text": message[:3900],
+                    "disable_web_page_preview": True,
+                })
+            except Exception as exc:
+                LOG.warning("Could not notify admin %s: %s", chat_id, exc)
+
     async def refresh_runtime_settings(self) -> None:
         assert self.pool
         now = asyncio.get_running_loop().time()
-        if now-self.last_settings_refresh < 30:
+        if now - self.last_settings_refresh < 30:
             return
         self.last_settings_refresh = now
-        rows = await self.pool.fetch("SELECT key,value FROM public.bot_settings WHERE key IN ('historical_indexer_batch_size','historical_indexer_poll_interval')")
+        rows = await self.pool.fetch(
+            "SELECT key,value FROM public.bot_settings WHERE key IN ('historical_indexer_batch_size','historical_indexer_poll_interval')"
+        )
         for row in rows:
             try:
                 value = int(str(row["value"]).strip('"'))
             except (TypeError, ValueError):
                 continue
             if row["key"] == "historical_indexer_batch_size":
-                self.batch_size = min(max(value,10),500)
+                self.batch_size = min(max(value, 1), 100)
             elif row["key"] == "historical_indexer_poll_interval":
-                self.poll_interval = min(max(value,2),30)
-
-    async def enqueue_due_sources(self) -> None:
-        assert self.pool
-        raw = await self.pool.fetchval("SELECT value FROM public.bot_settings WHERE key='historical_indexer_scan_interval_minutes'")
-        try:
-            interval = min(max(int(str(raw).strip('"')),15),10080) if raw is not None else 1440
-        except (TypeError, ValueError):
-            interval = 1440
-        await self.pool.execute("""
-          INSERT INTO public.historical_index_jobs(source_id,source_chat_id,status,media_mode,requested_by)
-          SELECT s.id,s.source_chat_id,'queued',s.media_mode,s.created_by
-          FROM public.index_sources s
-          WHERE s.is_active
-            AND (s.last_scan_completed_at IS NULL OR s.last_scan_completed_at<NOW()-make_interval(mins=>$1))
-            AND NOT EXISTS (SELECT 1 FROM public.historical_index_jobs j
-              WHERE j.source_id=s.id AND j.status IN ('queued','running','paused'))
-            AND NOT EXISTS (SELECT 1 FROM public.historical_index_jobs f
-              WHERE f.source_id=s.id AND f.status='failed' AND f.created_at>NOW()-INTERVAL '24 hours')
-        """, interval)
+                self.poll_interval = min(max(value, 2), 30)
 
     async def run(self) -> None:
         try:
             await self.start()
-            LOG.info("Historical indexer worker ready | worker_id=%s", self.worker_id)
+            LOG.info("Bot API historical indexer ready | worker_id=%s", self.worker_id)
             while not self.stop_event.is_set():
-                if self.auth_manager and self.pool and await self.auth_manager.process_one(self.pool,self):
-                    continue
-                if self.client and await self.indexing_enabled():
+                if await self.indexing_enabled():
                     await self.refresh_runtime_settings()
-                    now=asyncio.get_running_loop().time()
-                    if now-self.last_auto_scan_check>=60:
-                        self.last_auto_scan_check=now
-                        await self.enqueue_due_sources()
                     job = await self.claim_job()
                     if job:
                         await self.process_job(job)
