@@ -3648,8 +3648,8 @@ deliveryBot?.command('start', async (ctx) => {
       try {
         const result = await enqueueForwardedHistoricalSource({
           sourceChatId: String(origin.chat.id),
-          sourceUsername: origin.chat.username || null,
-          title: origin.chat.title || origin.chat.username || String(origin.chat.id),
+          sourceUsername: ('username' in origin.chat ? origin.chat.username : null) || null,
+          title: (('title' in origin.chat ? origin.chat.title : null) || ('username' in origin.chat ? origin.chat.username : null) || String(origin.chat.id)),
           latestMessageId: origin.message_id,
           requestedBy: ctx.from.id,
         });
