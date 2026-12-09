@@ -64,6 +64,35 @@ export async function searchVideos(query: string, limit = 24, offset = 0, includ
   };
 }
 
+export async function searchAdminVideos(
+  query = '',
+  status: 'all' | 'pending' | 'available' | 'failed' | 'disabled' = 'all',
+  limit = 30,
+  offset = 0,
+): Promise<{ videos: VideoRecord[]; total: number }> {
+  const supabase = getSupabase();
+  const trimmed = query.trim();
+  const normalized = normalizeCode(trimmed);
+  const safeLimit = Math.min(Math.max(Number.isFinite(limit) ? Math.floor(limit) : 30, 1), 100);
+  const safeOffset = Math.max(Number.isFinite(offset) ? Math.floor(offset) : 0, 0);
+
+  let dbQuery = supabase.from('videos').select('*', { count: 'exact' });
+  if (status !== 'all') dbQuery = dbQuery.eq('status', status);
+
+  if (normalized) {
+    dbQuery = dbQuery.ilike('normalized_code', '%' + normalized + '%');
+  } else if (trimmed) {
+    const searchTerm = trimmed.replace(/[%_]/g, '\\export async function getVideoByCode(code: string): Promise<VideoRecord | null> {');
+    dbQuery = dbQuery.or('code.ilike.%' + searchTerm + '%,title.ilike.%' + searchTerm + '%,description.ilike.%' + searchTerm + '%');
+  }
+
+  const { data, count, error } = await dbQuery
+    .order('created_at', { ascending: false })
+    .range(safeOffset, safeOffset + safeLimit - 1);
+  if (error) throw new Error('Database error searching admin catalog: ' + error.message);
+  return { videos: (data as VideoRecord[]) || [], total: count || 0 };
+}
+
 export async function getVideoByCode(code: string): Promise<VideoRecord | null> {
   const supabase = getSupabase();
   const norm = normalizeCode(code) || code.trim().toUpperCase();
