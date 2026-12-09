@@ -285,9 +285,13 @@ class HistoricalIndexer:
         job_id = int(job["id"])
         source_chat_id = str(job["source_chat_id"])
         anchor = int(job["end_message_id"] or 0)
-        cursor = int(job["last_processed_message_id"] or 0) or anchor
-        if cursor < 1:
+        checkpoint = int(job["last_processed_message_id"] or 0)
+        cursor = anchor if checkpoint == 0 else checkpoint
+        if anchor < 1:
             await self.fail_job(job_id, "This job has no forwarded channel post as its starting point. Re-add it by forwarding a recent post.")
+            return
+        if cursor < 1:
+            await self.finish_job(job_id, "completed")
             return
 
         LOG.info("Bot API historical job started | job_id=%s | source=%s | anchor=%s | dump=%s",
@@ -332,7 +336,7 @@ class HistoricalIndexer:
                 scanned = len(message_ids)
                 sent = len(forwarded)
                 skipped = max(0, scanned - sent)
-                next_cursor = lower - 1
+                next_cursor = lower - 1 if lower > 1 else -1
                 state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0)
                 cursor = next_cursor
                 if state == "cancel":
@@ -352,8 +356,11 @@ class HistoricalIndexer:
                 return
             await self.finish_job(job_id, "completed")
             LOG.info("Bot API historical job completed | job_id=%s", job_id)
+            total_forwarded = await self.pool.fetchval(
+                "SELECT indexed_count FROM public.historical_index_jobs WHERE id=$1", job_id
+            )
             await self.notify_admins(
-                f"✅ Historical forwarding completed\nJob: #{job_id}\nSource: {source_chat_id}\nForwarded: {job['indexed_count']}"
+                f"✅ Historical forwarding completed\nJob: #{job_id}\nSource: {source_chat_id}\nForwarded: {int(total_forwarded or 0)}"
             )
         except Exception as exc:
             LOG.exception("Bot API historical job failed | job_id=%s", job_id)
