@@ -20,7 +20,7 @@ import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchRe
 import { registerPaymentEvents } from './events/payments.ts';
 import { getActiveBotRole as getStoredActiveBotRole, setActiveBotRole } from './state.ts';
 import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePremiumPackage, sendPremiumStore, sendPremiumInvoice } from './premium.ts';
-import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueHistoricalSource, enqueueForwardedHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
+import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueForwardedHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
 import { registerTelegramErrorHandler } from './middleware/errorHandler.ts';
 import { registerUserTrackingMiddleware } from './middleware/userTracking.ts';
 import { issueAdminWebLoginToken } from '../services/adminWebAuth.ts';
@@ -1802,7 +1802,7 @@ deliveryBot?.command('start', async (ctx) => {
     await setAdminSession(ctx.from!.id, 'historical_source_add', 'awaiting_channel');
     await ctx.answerCbQuery();
     return ctx.reply(
-      '➕ <b>Add Historical Source</b>\n\nSend a public channel as <code>@username</code> or <code>https://t.me/username</code>, or send its numeric ID (for example <code>-1001234567890</code>).\n\nThe worker will scan <b>all available messages</b>, newest to oldest. The Pyrogram account must already have access to the channel.\n\nSend /cancel to stop.',
+      '➕ <b>Add Historical Source</b>\\n\\nForward the <b>latest post</b> from the channel you want to index. I will identify its channel and message ID, then forward older available posts into the existing dump channel.\\n\\nThe Admin Bot must be an administrator in both the source channel and dump channel, with permission to post in the dump channel. No user session is needed.\\n\\nSend /cancel to stop.',
       { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'admin:history:add:cancel')]]) },
     );
   });
