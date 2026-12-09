@@ -298,11 +298,11 @@ class HistoricalIndexer:
         source_chat_id = str(job["source_chat_id"])
         anchor = int(job["end_message_id"] or 0)
         checkpoint = int(job["last_processed_message_id"] or 0)
-        cursor = anchor if checkpoint == 0 else checkpoint
+        cursor = checkpoint + 1 if checkpoint > 0 else 1
         if anchor < 1:
             await self.fail_job(job_id, "This job has no forwarded channel post as its starting point. Re-add it by forwarding a recent post.")
             return
-        if cursor < 1:
+        if cursor > anchor:
             await self.finish_job(job_id, "completed")
             return
 
@@ -314,9 +314,10 @@ class HistoricalIndexer:
             source_member = await self.api_call("getChatMember", {"chat_id": source_chat_id, "user_id": self.bot_id})
             if source_member.get("status") not in ("administrator", "creator"):
                 raise RuntimeError("The Admin Bot must be an administrator in the source channel before forwarding history.")
-            while cursor >= 1 and not self.stop_event.is_set():
-                lower = max(1, cursor - self.batch_size + 1)
-                message_ids = list(range(lower, cursor + 1))
+            while cursor <= anchor and not self.stop_event.is_set():
+                lower = cursor
+                upper = min(anchor, cursor + self.batch_size - 1)
+                message_ids = list(range(lower, upper + 1))
                 try:
                     forwarded = await self.api_call(
                         "forwardMessages",
@@ -338,7 +339,7 @@ class HistoricalIndexer:
                     # A single protected/deleted post can make a bulk request fail.
                     # Fall back to individual forwards so one bad ID cannot discard
                     # the other valid posts in the same range.
-                    LOG.warning("Bulk forward rejected; retrying IDs individually | range=%s..%s | %s", lower, cursor, exc)
+                    LOG.warning("Bulk forward rejected; retrying IDs individually | range=%s..%s | %s", lower, upper, exc)
                     forwarded = []
                     for message_id in message_ids:
                         try:
@@ -374,9 +375,9 @@ class HistoricalIndexer:
                 scanned = len(message_ids)
                 sent = len(forwarded)
                 skipped = max(0, scanned - sent)
-                next_cursor = lower - 1 if lower > 1 else -1
+                next_cursor = upper
                 state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0)
-                cursor = next_cursor
+                cursor = upper + 1
                 if state == "cancel":
                     await self.finish_job(job_id, "cancelled")
                     return
