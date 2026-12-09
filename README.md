@@ -167,3 +167,18 @@ sudo systemctl restart telegram-bot-service
 - Keep Node.js and dependencies updated.
 - Telegram long polling is always used by default. `WEBHOOK_URL` and `WEBHOOK_SECRET` are not needed for the single-service Render deployment.
 - Monitor the readiness endpoint and application logs after deployment.
+
+## Website admin dashboard
+
+The public catalogue remains available at `/`. The private administration panel is available at `/admin`.
+
+1. Open a private chat with the configured Admin Bot and send `/webadmin`.
+2. Open the Admin Dashboard link returned by the bot.
+3. Paste the one-time token into the login page.
+4. The token expires after 5 minutes and is consumed on its first successful verification. A successful browser session lasts up to 12 hours.
+
+The Admin Bot also responds to `/start`. Its Telegram command menu is separate from the public Delivery Bot menu. Only Telegram IDs listed in `ADMIN_IDS` can generate website login tokens.
+
+Set `PUBLIC_APP_URL` to the public website origin (for example, `https://piratecultjav.onrender.com`). The legacy `ADMIN_API_KEY` remains optional for trusted scripts; it is not needed for browser dashboard login.
+
+The dashboard currently includes system overview, index-job queue/retry, user broadcast, force-sub channel management, and runtime settings.
