@@ -20,7 +20,7 @@ import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchRe
 import { registerPaymentEvents } from './events/payments.ts';
 import { getActiveBotRole as getStoredActiveBotRole, setActiveBotRole } from './state.ts';
 import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePremiumPackage, sendPremiumStore, sendPremiumInvoice } from './premium.ts';
-import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueForwardedHistoricalSource, enqueueExistingHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
+import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueForwardedHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
 import { registerTelegramErrorHandler } from './middleware/errorHandler.ts';
 import { registerUserTrackingMiddleware } from './middleware/userTracking.ts';
 import { issueAdminWebLoginToken } from '../services/adminWebAuth.ts';
@@ -1741,7 +1741,7 @@ deliveryBot?.command('start', async (ctx) => {
         '\n   Scanned ' + job.scanned_count + ' · Indexed ' + job.indexed_count + ' · Errors ' + job.failed_count +
         (job.error ? '\n   ❌ ' + escapeHtml(job.error.slice(0, 180)) : '')
       ).join('\n') : 'No historical jobs yet.') + '\n\n' +
-      '<i>New sources are scanned from the latest message through all available history.</i>';
+      '<i>Forward a recent post to start a Bot API scan backwards into the dump channel.</i>';
     const keyboard = Markup.inlineKeyboard([
       [Markup.button.callback('➕ Add Channel', 'admin:history:add'), Markup.button.callback('📋 Sources', 'admin:history:sources')],
       [Markup.button.callback('▶️ Start', 'admin:history:start'), Markup.button.callback('⏸ Pause', 'admin:history:pause')],
@@ -1834,30 +1834,12 @@ deliveryBot?.command('start', async (ctx) => {
 
   controllerBot.action(/^admin:history:queue:([0-9a-f-]{36})$/i, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
-    try {
-      const result = await enqueueExistingHistoricalSource(ctx.match[1], ctx.from!.id);
-      const label = escapeHtml(result.source.title || result.source.source_username || result.source.source_chat_id);
-      await ctx.answerCbQuery(result.alreadyQueued ? 'Already queued or running.' : 'Channel queued.');
-      await ctx.reply(
-        (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Channel queued for full-history indexing.') +
-        '\n\n📡 <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>',
-        { parse_mode: 'HTML' },
-      );
-      const sources = await listHistoricalSources(20);
-      const rows = sources.map((source) => [
-        Markup.button.callback(
-          `📥 ${(source.title || source.source_username || source.source_chat_id).slice(0, 28)}`,
-          `admin:history:queue:${source.id}`,
-        ),
-      ]);
-      rows.push([Markup.button.callback('➕ Add another channel', 'admin:history:add')]);
-      rows.push([Markup.button.callback('⬅️ History', 'admin:history')]);
-      return ctx.reply('<b>SELECT ANOTHER CHANNEL</b>', { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      await ctx.answerCbQuery('Could not queue channel.', { show_alert: true });
-      return ctx.reply('❌ <b>Historical indexing error</b>\n' + escapeHtml(message), { parse_mode: 'HTML' });
-    }
+    await setAdminSession(ctx.from!.id, 'historical_source_add', 'awaiting_channel');
+    await ctx.answerCbQuery('Forward a recent post from this channel.');
+    return ctx.reply(
+      '📡 <b>Forward a recent post</b> from the selected source channel. The post identifies the channel and starting message; older available posts will be forwarded into the dump channel.\n\nThe Admin Bot must be an administrator in the source and dump channels.',
+      { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'admin:history:add:cancel')]]) },
+    );
   });
 
   controllerBot.action('admin:history', async (ctx) => {
