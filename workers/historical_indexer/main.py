@@ -87,6 +87,18 @@ class HistoricalIndexer:
         )
         # Validate destination permissions before accepting jobs.
         await self.api_call("getChat", {"chat_id": self.dump_chat_id})
+        destination_member = await self.api_call("getChatMember", {"chat_id": self.dump_chat_id, "user_id": self.bot_id})
+        if destination_member.get("status") not in ("administrator", "creator"):
+            raise RuntimeError("The Admin Bot must be an administrator in the configured dump channel.")
+        if destination_member.get("status") != "creator" and destination_member.get("can_post_messages") is False:
+            raise RuntimeError("The Admin Bot cannot post in the configured dump channel.")
+        assert self.pool
+        await self.pool.execute("""
+            UPDATE public.historical_index_jobs
+            SET status='failed', error='Legacy job has no forwarded-post anchor. Re-add this source by forwarding a recent channel post.',
+                lease_owner=NULL, lease_expires_at=NULL, finished_at=NOW(), updated_at=NOW()
+            WHERE status IN ('queued','running','paused') AND end_message_id IS NULL
+        """)
 
     async def stop(self) -> None:
         self.stop_event.set()
@@ -297,8 +309,11 @@ class HistoricalIndexer:
         LOG.info("Bot API historical job started | job_id=%s | source=%s | anchor=%s | dump=%s",
                  job_id, source_chat_id, anchor, self.dump_chat_id)
         try:
-            # Validate access once. A bot must be a member/admin in the source channel.
+            # A bot must be an administrator in the source channel to read its history.
             await self.api_call("getChat", {"chat_id": source_chat_id})
+            source_member = await self.api_call("getChatMember", {"chat_id": source_chat_id, "user_id": self.bot_id})
+            if source_member.get("status") not in ("administrator", "creator"):
+                raise RuntimeError("The Admin Bot must be an administrator in the source channel before forwarding history.")
             while cursor >= 1 and not self.stop_event.is_set():
                 lower = max(1, cursor - self.batch_size + 1)
                 message_ids = list(range(lower, cursor + 1))
