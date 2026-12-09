@@ -197,17 +197,50 @@ async function restartDeliveryRuntime(): Promise<boolean> {
   return deliveryRestartPromise;
 }
 
+/**
+ * Telegram requires callback queries to be acknowledged quickly. Some admin actions
+ * perform database or Telegram API work and can take longer than Telegram's callback
+ * window. Acknowledge once up front, then let the action continue independently of
+ * Telegraf's update-handler timeout. Existing handlers may still call answerCbQuery;
+ * make those calls idempotent so they cannot trigger "query is too old".
+ */
+function registerFastCallbackMiddleware(bot: Telegraf, botLabel: string): void {
+  bot.use(async (ctx, next) => {
+    if (!ctx.callbackQuery) return next();
+
+    const originalAnswer = ctx.answerCbQuery.bind(ctx);
+    let acknowledgement: Promise<unknown> | null = null;
+    ctx.answerCbQuery = ((...args: any[]) => {
+      if (acknowledgement) return acknowledgement;
+      acknowledgement = originalAnswer(...args).catch(() => undefined);
+      return acknowledgement;
+    }) as typeof ctx.answerCbQuery;
+
+    // Stop Telegram's spinner before any handler performs I/O.
+    await ctx.answerCbQuery().catch(() => undefined);
+
+    // Do not keep the polling/webhook update open while a callback action works.
+    // The action retains its normal error logging, but a late failure cannot hold
+    // up acknowledgement or cause Telegram to retry this update.
+    void next().catch((error: unknown) => {
+      console.error(`[${botLabel}] Callback handler failed for update #${ctx.update.update_id}:`, error);
+    });
+  });
+}
+
 function setupBots(controllerBot: Telegraf, deliveryBot: Telegraf | null): void {
 
   if (deliveryBot) {
     registerPaymentEvents(deliveryBot);
     installMessageDeleteTimer(deliveryBot);
     registerTelegramErrorHandler(deliveryBot);
+    registerFastCallbackMiddleware(deliveryBot, 'DeliveryBot');
     registerUserTrackingMiddleware(deliveryBot);
   }
 
   installMessageDeleteTimer(controllerBot);
   registerTelegramErrorHandler(controllerBot);
+  registerFastCallbackMiddleware(controllerBot, 'AdminBot');
   registerUserTrackingMiddleware(controllerBot);
 
   // The controller is the private Admin Bot; its command set is intentionally separate
