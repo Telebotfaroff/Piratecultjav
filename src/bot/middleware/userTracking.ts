@@ -21,6 +21,9 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: str
 /** Saves user identity updates and filters blocked users before command handlers run. */
 export function registerUserTrackingMiddleware(bot: Telegraf): void {
   bot.use(async (ctx, next) => {
+    // Admin updates must never be blocked by public-user tracking or maintenance checks.
+    if (ctx.from && isAdmin(ctx.from.id)) return next();
+
     if (ctx.from) {
       // One atomic RPC replaces the previous SELECT + UPSERT + blocked-status SELECT.
       let trackedUser: { is_new: boolean; is_blocked: boolean };
@@ -30,7 +33,7 @@ export function registerUserTrackingMiddleware(bot: Telegraf): void {
           username: ctx.from.username,
           first_name: ctx.from.first_name,
           last_name: ctx.from.last_name,
-        });
+        }), 10_000, 'User tracking');
       } catch (err) {
         console.error('[UserTracking] Database check failed; update was not processed:', err instanceof Error ? err.message : String(err));
         // Fail closed: without the database we cannot safely determine whether this
