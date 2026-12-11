@@ -1,7 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { Telegraf, Markup } from 'telegraf';
 import { config, isAdmin } from '../config.ts';
-import { normalizeCode, cleanActressList, cleanTitle } from '../services/code.ts';
+import { normalizeCode, extractCodes, cleanActressList, cleanTitle } from '../services/code.ts';
 import { searchVideos, getVideoById, getVideoByCode, countVideos, listVideosWithoutThumbnail, updateVideoMetadata, deleteVideo, updateVideoStatus } from '../services/videos.ts';
 import { countJobs } from '../services/indexJobs.ts';
 import { consumeVideoDownload, refundVideoDownload, markVideoDownloadDelivered, getUserDashboard, getReferralLeaderboard, completeReferral, countUsers } from '../services/users.ts';
@@ -81,10 +81,13 @@ async function deliverVideoToUser(bot: Telegraf, ctx: any, identifier: string, s
     // A direct code/deep-link lookup must also respect multipart indexing.
     // Otherwise getVideoByCode() returns the one legacy row overwritten by the
     // last uploaded part and silently delivers only that message.
-    if (norm && /^(?:FC2[-_]?\\d{5,8}|[A-Z]{2,6}[-_]?\\d{2,5})$/i.test(rawCode)) {
-      const groups = await searchMediaPartGroups(norm, 10);
-      const multipartGroup = groups.find(group => normalizeCode(group.group_key) === norm);
-      if (multipartGroup) return deliverMediaPartGroup(bot, ctx, multipartGroup.id);
+    if (norm) {
+      const groups = await searchMediaPartGroups(norm, 20);
+      const matchingGroups = groups.filter(group =>
+        extractCodes(`${group.group_key} ${group.title || ''}`).includes(norm)
+      );
+      if (matchingGroups.length === 1) return deliverMediaPartGroup(bot, ctx, matchingGroups[0].id);
+      if (matchingGroups.length > 1) return handleSearchQuery(ctx, rawCode, 0);
     }
 
     // 1. Try finding video by exact code or normalized code or database ID
@@ -255,7 +258,7 @@ async function deliverVideoToUser(bot: Telegraf, ctx: any, identifier: string, s
   }
 }
 
-async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: string) {
+export async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: string) {
   if(!ctx.from||!ctx.chat)return;
   let reserved=false;let reservationId:string|null=null;let sent=0;
   try {
@@ -264,7 +267,7 @@ async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: string) {
     if(group.expected_parts&&group.parts.length<group.expected_parts)return ctx.reply(`⚠️ Collection incomplete: ${group.parts.length}/${group.expected_parts} parts indexed. Try again after indexing finishes.`);
     if(!isAdmin(ctx.from.id)){
       const fs=await checkUserForceSub(bot,ctx.from.id);
-      if(!fs.passed){const rows=fs.missingChannels.map(ch=>[Markup.button.url(ch.request_mode?'📨 Request to Join '+ch.title:'Join '+ch.title,ch.invite_link||'https://t.me/'+ch.channel_id.replace('@',''))]);return ctx.reply('🔒 Join the required channel(s), then tap Download All Parts again.',Markup.inlineKeyboard(rows));}
+      if(!fs.passed){const rows=fs.missingChannels.map(ch=>[Markup.button.url(ch.request_mode?'📨 Request to Join '+ch.title:'Join '+ch.title,ch.invite_link||'https://t.me/'+ch.channel_id.replace('@',''))]);rows.push([Markup.button.callback('🔄 Check Again / Download All Parts',`downloadparts:${groupId}`)]);return ctx.reply('🔒 Join the required channel(s), then tap Download All Parts again.',Markup.inlineKeyboard(rows));}
       reservationId=randomUUID();const allowance=await consumeVideoDownload(ctx.from.id,reservationId);
       if(!allowance.allowed)return ctx.reply('🚫 Daily video limit reached.');reserved=true;
     }
@@ -492,7 +495,9 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
 
     // A legacy videos row may point only to the last uploaded part. Prefer the
     // multipart source group and never expose that row as a standalone download.
-    const multipartCodes = new Set(partGroups.map(group => normalizeCode(group.group_key)).filter(Boolean));
+    const multipartCodes = new Set(partGroups.flatMap(group =>
+      extractCodes(`${group.group_key} ${group.title || ''}`)
+    ));
     const videos = catalogVideos.filter(video => !multipartCodes.has(normalizeCode(video.normalized_code || video.code)));
     const total = Math.max(0, catalogTotal - (catalogVideos.length - videos.length));
 
