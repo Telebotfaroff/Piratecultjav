@@ -1733,66 +1733,33 @@ deliveryBot?.command('start', async (ctx) => {
   });
 
   async function showHistoricalIndexer(ctx: any, edit = true) {
-    const [status, sources, recentJobs] = await Promise.all([
-      getHistoricalIndexerStatus(), listHistoricalSources(8), listRecentHistoricalJobs(5),
-    ]);
-    const activeJob = recentJobs.find(job => job.status === 'running' || job.status === 'queued' || job.status === 'paused');
-    const sourceLines = sources.length
-      ? sources.map((source, index) =>
-          `${index + 1}. ${escapeHtml(source.title || source.source_username || source.source_chat_id)} · ${source.is_active ? '🟢' : '⚪'}`
-        )
-      : ['No source channels added yet.'];
-    const jobLines = recentJobs.length
-      ? recentJobs.map(job => {
-          const icon = job.status === 'completed' ? '✅' : job.status === 'failed' ? '❌' :
-            job.status === 'running' ? '🔄' : job.status === 'paused' ? '⏸' :
-            job.status === 'cancelled' ? '🛑' : '⏳';
-          const anchor = Number(job.end_message_id || 0);
-          const current = Number(job.last_processed_message_id || 0);
-          const percent = anchor > 0 ? Math.min(100, current / anchor * 100).toFixed(1) : '0.0';
-          return `${icon} <b>#${job.id}</b> · ${escapeHtml(job.status)}` +
-            `\n   Scanned ${job.scanned_count.toLocaleString()} · Indexed ${job.indexed_count.toLocaleString()}` +
-            `\n   Duplicate ${job.duplicate_count.toLocaleString()} · Skipped ${job.skipped_count.toLocaleString()} · Errors ${job.failed_count.toLocaleString()}` +
-            (job.status === 'running' ? `\n   Progress: ${percent}% · Message ${current.toLocaleString()}/${anchor.toLocaleString()}` : '') +
-            (job.error ? `\n   ⚠️ ${escapeHtml(job.error.slice(0, 140))}` : '');
-        }).join('\n')
-      : 'No indexing jobs yet.';
+    const [status, jobs] = await Promise.all([getHistoricalIndexerStatus(), listRecentHistoricalJobs(1)]);
+    const job = jobs[0] || null;
+    const source = job ? escapeHtml(job.source_chat_id) : 'Forward a channel post to begin';
+    const state = job ? escapeHtml(job.status.toUpperCase()) : 'WAITING';
+    const anchor = Number(job?.end_message_id || 0);
+    const current = Number(job?.last_processed_message_id || 0);
+    const percent = anchor ? Math.min(100, current / anchor * 100).toFixed(1) : '0.0';
     const dumpId = String(config.dumpChatId || '').trim();
-    const internalId = dumpId.replace(/^-100/, '');
-    const dumpUrl = /^-100\d+$/.test(dumpId) ? `https://t.me/c/${internalId}` : `https://t.me/${dumpId.replace(/^@/, '')}`;
-    const body =
-      '🕘 <b>HISTORICAL INDEXER</b>\n━━━━━━━━━━━━━━━━━━━━\n\n' +
-      '⚙️ Status: <b>' + (status.enabled ? '🟢 ENABLED' : '⏸ STOPPED') + '</b>\n' +
-      '📡 Sources: <b>' + sources.length + '</b>\n' +
-      '⏳ Queued: <b>' + status.queued + '</b> · 🔄 Running: <b>' + status.running + '</b>\n' +
-      '⏸ Paused: <b>' + status.paused + '</b> · ❌ Failed: <b>' + status.failed + '</b> · 🛑 Cancelled: <b>' + status.cancelled + '</b>\n' +
-      '✅ Completed: <b>' + status.completed + '</b> · 📦 Total: <b>' + status.total + '</b>\n\n' +
-      '<b>Source channels</b>\n' + sourceLines.join('\n') + '\n\n' +
-      '<b>Recent indexing jobs</b>\n' + jobLines + '\n\n' +
-      '<i>Forward the latest post from a source channel when adding it. The worker scans older message IDs in original order and forwards available posts to the dump channel.</i>';
-    const rows: any[] = [
-      [Markup.button.callback('➕ Add source channel', 'admin:history:add'), Markup.button.url('📂 View dump channel', dumpUrl)],
-    ];
-    if (status.enabled) {
-      rows.push([Markup.button.callback('🛑 Stop indexing', 'admin:history:stop')]);
-    } else {
-      rows.push([Markup.button.callback('▶️ Start indexing', 'admin:history:start')]);
-    }
-    if (activeJob) rows.push([Markup.button.callback('❌ Cancel current job #' + activeJob.id, 'admin:history:cancel:' + activeJob.id)]);
-    rows.push([Markup.button.callback('📋 Manage source channels', 'admin:history:sources')]);
+    const dumpUrl = /^-100\\d+$/.test(dumpId) ? 'https://t.me/c/' + dumpId.replace(/^-100/, '') : 'https://t.me/' + dumpId.replace(/^@/, '');
+    const body = '🕘 <b>HISTORICAL REINDEX</b>\\n\\n' +
+      '📡 Source: <b>' + source + '</b>\\n📦 Destination: <b>Dump channel</b>\\n' +
+      '⚙️ Worker: <b>' + (status.enabled ? '🟢 Enabled' : '⏸ Stopped') + '</b>\\n' +
+      '📍 Latest job: <b>' + state + '</b>' +
+      (job ? '\\n🆔 Job: <code>#' + job.id + '</code>\\n📊 Progress: <b>' + percent + '%</b>' +
+        '\\n🎬 Indexed: <b>' + job.indexed_count + '</b> · 🔁 Duplicates: <b>' + job.duplicate_count + '</b>' +
+        '\\n⏭ Skipped: <b>' + job.skipped_count + '</b> · ⚠️ Errors: <b>' + job.failed_count + '</b>' : '') +
+      '\\n\\n<i>Forward the latest post from a channel. The bot will automatically reindex older message IDs into the dump channel and check existing records.</i>';
+    const rows: any[] = [[Markup.button.callback('📨 Forward latest source post', 'admin:history:add')], [Markup.button.url('📂 Open dump channel', dumpUrl)]];
+    rows.push([Markup.button.callback(status.enabled ? '🛑 Stop' : '▶️ Resume indexing', status.enabled ? 'admin:history:stop' : 'admin:history:start')]);
     rows.push([Markup.button.callback('🔄 Refresh', 'admin:history'), Markup.button.callback('⬅️ Admin Center', 'settings:main')]);
     const keyboard = Markup.inlineKeyboard(rows);
     if (edit && ctx.callbackQuery) {
-      try {
-        return await ctx.editMessageText(body, { parse_mode: 'HTML', ...keyboard });
-      } catch (error) {
-        if (error instanceof Error && /message is not modified/i.test(error.message)) return;
-        throw error;
-      }
+      try { return await ctx.editMessageText(body, { parse_mode: 'HTML', ...keyboard }); }
+      catch (error) { if (error instanceof Error && /message is not modified/i.test(error.message)) return; throw error; }
     }
     return ctx.reply(body, { parse_mode: 'HTML', ...keyboard });
   }
-
   controllerBot.command('history', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
     try { return await showHistoricalIndexer(ctx, false); }
@@ -3724,11 +3691,12 @@ deliveryBot?.command('start', async (ctx) => {
           latestMessageId: origin.message_id,
           requestedBy: ctx.from.id,
         });
+        await startHistoricalIndexer();
         await clearAdminSession(ctx.from.id);
         const label = escapeHtml(result.source.title || result.source.source_username || result.source.source_chat_id);
         await ctx.reply(
-          (result.alreadyQueued ? 'ℹ️ This channel already has an active job.' : '✅ Bot API historical forwarding job queued.') +
-          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📍 Starting message: <code>' + origin.message_id + '</code>\n📦 Destination: <b>Existing dump channel</b>\n\nThe worker will scan available message IDs from oldest to the forwarded post and preserve the original post order.',
+          (result.alreadyQueued ? 'ℹ️ This channel already has an active reindex job.' : '✅ Reindex job created and started.') +
+          '\n\n📡 Source: <b>' + label + '</b>\n🆔 Job: <code>#' + result.jobId + '</code>\n📍 Latest message: <code>' + origin.message_id + '</code>\n📦 Destination: <b>Existing dump channel</b>\n\nThe worker will scan from the oldest available message ID through this post and check existing records and multipart references.',
           { parse_mode: 'HTML' },
         );
         return showHistoricalIndexer(ctx, false);
