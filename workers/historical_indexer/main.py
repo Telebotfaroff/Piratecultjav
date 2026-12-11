@@ -58,7 +58,7 @@ class HistoricalIndexer:
     def __init__(self) -> None:
         self.worker_id = os.environ.get("INDEXER_WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}")
         self.poll_interval = max(2, int(os.environ.get("POLL_INTERVAL_SECONDS", "5")))
-        self.batch_size = min(max(int(os.environ.get("BATCH_SIZE", "50")), 1), 100)
+        self.batch_size = min(max(int(os.environ.get("BATCH_SIZE", "20")), 1), 25)
         # One forwarded post per API call, paced below common channel limits.
         self.forward_delay = min(max(float(os.environ.get("FORWARD_DELAY_SECONDS", "3.2")), 3.1), 30.0)
         self.stop_event = asyncio.Event()
@@ -140,7 +140,7 @@ class HistoricalIndexer:
                 return await asyncio.to_thread(self._api_request, method, payload)
             except BotApiError as exc:
                 if exc.retry_after:
-                    delay = min(max(exc.retry_after, 1), 120)
+                    delay = max(exc.retry_after, 1)
                     LOG.warning("Telegram flood control | method=%s | retry_after=%ss", method, delay)
                     await asyncio.sleep(delay + 1)
                     continue
@@ -314,7 +314,7 @@ class HistoricalIndexer:
                     """
                     UPDATE public.media_source_refs
                     SET part_group_key=$4,part_number=$2,part_total=$3,
-                        code=COALESCE(code,$5),updated_at=NOW()
+                        code=COALESCE($5,code),updated_at=NOW()
                     WHERE id=$1
                     """,
                     updates,
@@ -548,7 +548,7 @@ class HistoricalIndexer:
             except (TypeError, ValueError):
                 continue
             if row["key"] == "historical_indexer_batch_size":
-                self.batch_size = min(max(value, 1), 100)
+                self.batch_size = min(max(value, 1), 25)
             elif row["key"] == "historical_indexer_poll_interval":
                 self.poll_interval = min(max(value, 2), 30)
 
