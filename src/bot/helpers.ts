@@ -78,6 +78,15 @@ async function deliverVideoToUser(bot: Telegraf, ctx: any, identifier: string, s
     const rawCode = identifier.trim();
     const norm = normalizeCode(rawCode);
 
+    // A direct code/deep-link lookup must also respect multipart indexing.
+    // Otherwise getVideoByCode() returns the one legacy row overwritten by the
+    // last uploaded part and silently delivers only that message.
+    if (norm && /^(?:FC2[-_]?\\d{5,8}|[A-Z]{2,6}[-_]?\\d{2,5})$/i.test(rawCode)) {
+      const groups = await searchMediaPartGroups(norm, 10);
+      const multipartGroup = groups.find(group => normalizeCode(group.group_key) === norm);
+      if (multipartGroup) return deliverMediaPartGroup(bot, ctx, multipartGroup.id);
+    }
+
     // 1. Try finding video by exact code or normalized code or database ID
     let video = await getVideoByCode(rawCode);
     if (!video && norm) {
