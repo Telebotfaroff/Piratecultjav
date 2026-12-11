@@ -377,6 +377,18 @@ class HistoricalIndexer:
                     """, source_chat_id, group_key, identity_key, caption[:180] or None, part_total,
                 )
                 repaired += 1
+            # Old grouping keys can become empty after a legacy row is repaired.
+            await connection.execute(
+                """
+                DELETE FROM public.media_part_groups g
+                WHERE g.source_chat_id=$1
+                  AND NOT EXISTS (
+                    SELECT 1 FROM public.media_source_refs r
+                    WHERE r.source_chat_id=g.source_chat_id
+                      AND r.part_group_key=g.group_key
+                  )
+                """, source_chat_id,
+            )
         return repaired
 
     async def update_progress(
