@@ -217,7 +217,7 @@ export async function enqueueForwardedHistoricalSource(input: {
 }): Promise<{ source: HistoricalSource; jobId: number; alreadyQueued: boolean }> {
   const sourceChatId = String(input.sourceChatId).trim();
   const latestMessageId = Number(input.latestMessageId);
-  if (!/^-100\\d{5,}$/.test(sourceChatId)) {
+  if (!/^-100\d{5,}$/.test(sourceChatId)) {
     throw new Error('The forwarded post did not contain a valid channel ID.');
   }
   if (!Number.isSafeInteger(latestMessageId) || latestMessageId < 1) {
@@ -269,14 +269,35 @@ export async function enqueueForwardedHistoricalSource(input: {
 
   const { data: activeJob, error: activeError } = await supabase
     .from('historical_index_jobs')
-    .select('id')
+    .select('id, end_message_id, status')
     .eq('source_id', source.id)
     .in('status', ['queued', 'running', 'paused'])
     .order('created_at', { ascending: false })
     .limit(1)
     .maybeSingle();
   if (activeError) throw new Error(`Failed checking active channel jobs: ${activeError.message}`);
-  if (activeJob) return { source, jobId: Number(activeJob.id), alreadyQueued: true };
+  if (activeJob) {
+    // Repair legacy queued/paused jobs created without a forwarded-post anchor.
+    // The worker cannot process these jobs, so attach the freshly forwarded ID
+    // rather than returning "already queued" and leaving the source stuck.
+    if (activeJob.end_message_id == null && activeJob.status !== 'running') {
+      const { error: repairError } = await supabase
+        .from('historical_index_jobs')
+        .update({
+          end_message_id: latestMessageId,
+          last_processed_message_id: 0,
+          status: 'queued',
+          lease_owner: null,
+          lease_expires_at: null,
+          error: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', activeJob.id)
+        .is('end_message_id', null);
+      if (repairError) throw new Error(`Failed repairing unanchored historical job: ${repairError.message}`);
+    }
+    return { source, jobId: Number(activeJob.id), alreadyQueued: true };
+  }
 
   const { data: job, error: jobError } = await supabase
     .from('historical_index_jobs')
