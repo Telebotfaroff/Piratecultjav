@@ -455,7 +455,15 @@ class HistoricalIndexer:
         for chat_id in self.admin_chat_ids():
             try:
                 sent = await self.api_call("sendMessage", {
-                    "chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+                    "chat_id": chat_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                    "reply_markup": {
+                        "inline_keyboard": [[{
+                            "text": "❌ Cancel this job",
+                            "callback_data": f"admin:history:cancel:{int(job['id'])}",
+                        }]],
+                    },
                 })
                 self.progress_messages.append({
                     "chat_id": chat_id, "message_id": int(sent["message_id"]),
