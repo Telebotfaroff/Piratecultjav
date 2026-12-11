@@ -478,19 +478,25 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
       }
     }
 
-    const { videos, total } = await searchVideos(rawQuery, pageSize, offset);
+    const { videos: catalogVideos, total: catalogTotal } = await searchVideos(rawQuery, pageSize, offset);
     const partGroups = page === 0 ? await searchMediaPartGroups(rawQuery, 10) : [];
 
-    if (videos.length === 0) {
+    // A legacy videos row may point only to the last uploaded part. Prefer the
+    // multipart source group and never expose that row as a standalone download.
+    const multipartCodes = new Set(partGroups.map(group => normalizeCode(group.group_key)).filter(Boolean));
+    const videos = catalogVideos.filter(video => !multipartCodes.has(normalizeCode(video.normalized_code || video.code)));
+    const total = Math.max(0, catalogTotal - (catalogVideos.length - videos.length));
+
+    if (videos.length === 0 && partGroups.length === 0) {
       await notifyNotFound(ctx, rawQuery, 'catalog search');
-      const msg = `❌ No videos found matching <b>${escapeHtml(rawQuery)}</b>.\n\n💡 <i>Try searching with a code (e.g. <code>ADN-001</code>, <code>ROYD-312</code>) or keyword.</i>`;
+      const msg = `❌ No videos found matching <b>${escapeHtml(rawQuery)}</b>.\\n\\n💡 <i>Try searching with a code (e.g. <code>ADN-001</code>, <code>ROYD-312</code>) or keyword.</i>`;
       if (ctx.callbackQuery) {
         return ctx.editMessageText(msg, { parse_mode: 'HTML' }).catch(() => ctx.reply(msg, { parse_mode: 'HTML' }));
       }
       return ctx.reply(msg, { parse_mode: 'HTML' });
     }
 
-    const totalPages = Math.ceil(total / pageSize);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
     let html = `🔍 <b>Search Results for:</b> <code>${escapeHtml(rawQuery)}</code>\n`;
     html += `📊 <b>Found:</b> ${total} video${total === 1 ? '' : 's'} · <b>Page:</b> ${page + 1}/${totalPages}\n`;
@@ -549,10 +555,13 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
     html += `─────────────────────────\n`;
     html += `👇 <i>Tap a button below to get the video directly:</i>`;
 
-    // Bulk delivery applies to every match for this query, not only the visible page.
-    keyboardButtons.push([
-      Markup.button.callback(`⬇️ Download All (${total})`, 'downloadall:confirm'),
-    ]);
+    // Bulk delivery handles single-video rows only. Hide it for multipart
+    // searches so it cannot silently deliver just the final part.
+    if (partGroups.length === 0 && total > 0) {
+      keyboardButtons.push([
+        Markup.button.callback(`⬇️ Download All (${total})`, 'downloadall:confirm'),
+      ]);
+    }
 
     // Pagination row
     const navRow: any[] = [];
