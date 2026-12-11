@@ -31,6 +31,12 @@ export async function getHistoricalIndexerStatus(): Promise<HistoricalIndexerSta
 }
 
 export async function startHistoricalIndexer(): Promise<void> {
+  const supabase = getSupabase();
+  const { error } = await supabase
+    .from('historical_index_jobs')
+    .update({ status: 'queued', lease_owner: null, lease_expires_at: null, updated_at: new Date().toISOString() })
+    .eq('status', 'paused');
+  if (error) throw new Error(`Failed resuming historical jobs: ${error.message}`);
   await setSetting(CONTROL_KEY, true);
 }
 
