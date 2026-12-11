@@ -1742,15 +1742,15 @@ deliveryBot?.command('start', async (ctx) => {
     const current = Number(job?.last_processed_message_id || 0);
     const percent = anchor ? Math.min(100, current / anchor * 100).toFixed(1) : '0.0';
     const dumpId = String(config.dumpChatId || '').trim();
-    const dumpUrl = /^-100\\d+$/.test(dumpId) ? 'https://t.me/c/' + dumpId.replace(/^-100/, '') : 'https://t.me/' + dumpId.replace(/^@/, '');
-    const body = '🕘 <b>HISTORICAL REINDEX</b>\\n\\n' +
-      '📡 Source: <b>' + source + '</b>\\n📦 Destination: <b>Dump channel</b>\\n' +
-      '⚙️ Worker: <b>' + (status.enabled ? '🟢 Enabled' : '⏸ Stopped') + '</b>\\n' +
+    const dumpUrl = /^-100\d+$/.test(dumpId) ? 'https://t.me/c/' + dumpId.replace(/^-100/, '') : 'https://t.me/' + dumpId.replace(/^@/, '');
+    const body = '🕘 <b>HISTORICAL REINDEX</b>\n\n' +
+      '📡 Source: <b>' + source + '</b>\n📦 Destination: <b>Dump channel</b>\n' +
+      '⚙️ Worker: <b>' + (status.enabled ? '🟢 Enabled' : '⏸ Stopped') + '</b>\n' +
       '📍 Latest job: <b>' + state + '</b>' +
-      (job ? '\\n🆔 Job: <code>#' + job.id + '</code>\\n📊 Progress: <b>' + percent + '%</b>' +
-        '\\n🎬 Indexed: <b>' + job.indexed_count + '</b> · 🔁 Duplicates: <b>' + job.duplicate_count + '</b>' +
-        '\\n⏭ Skipped: <b>' + job.skipped_count + '</b> · ⚠️ Errors: <b>' + job.failed_count + '</b>' : '') +
-      '\\n\\n<i>Forward the latest post from a channel. The bot will automatically reindex older message IDs into the dump channel and check existing records.</i>';
+      (job ? '\n🆔 Job: <code>#' + job.id + '</code>\n📊 Progress: <b>' + percent + '%</b>' +
+        '\n🎬 Indexed: <b>' + job.indexed_count + '</b> · 🔁 Duplicates: <b>' + job.duplicate_count + '</b>' +
+        '\n⏭ Skipped: <b>' + job.skipped_count + '</b> · ⚠️ Errors: <b>' + job.failed_count + '</b>' : '') +
+      '\n\n<i>Forward the latest post from a channel. The bot will automatically reindex older message IDs into the dump channel and check existing records.</i>';
     const rows: any[] = [[Markup.button.callback('📨 Forward latest source post', 'admin:history:add')], [Markup.button.url('📂 Open dump channel', dumpUrl)]];
     rows.push([Markup.button.callback(status.enabled ? '🛑 Stop' : '▶️ Resume indexing', status.enabled ? 'admin:history:stop' : 'admin:history:start')]);
     rows.push([Markup.button.callback('🔄 Refresh', 'admin:history'), Markup.button.callback('⬅️ Admin Center', 'settings:main')]);
@@ -1795,7 +1795,7 @@ deliveryBot?.command('start', async (ctx) => {
     try {
       await pauseHistoricalIndexer();
       await ctx.answerCbQuery('Indexing paused.');
-      await ctx.reply('⏸ <b>Historical reindex paused</b>\\n\\nThe current checkpoint is preserved. Press Resume when you want to continue.', {
+      await ctx.reply('⏸ <b>Historical reindex paused</b>\n\nThe current checkpoint is preserved. Press Resume when you want to continue.', {
         parse_mode: 'HTML',
         ...Markup.inlineKeyboard([[Markup.button.callback('▶️ Resume indexing', 'admin:history:start')], [Markup.button.callback('📊 History', 'admin:history')]]),
       });
