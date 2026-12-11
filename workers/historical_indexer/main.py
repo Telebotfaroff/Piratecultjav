@@ -69,6 +69,9 @@ class HistoricalIndexer:
         self.dump_chat_id = ""
         self.last_settings_refresh = 0.0
         self.last_forward_at = 0.0
+        self.progress_messages: list[dict[str, Any]] = []
+        self.progress_task: asyncio.Task | None = None
+        self.progress_state: dict[str, Any] = {}
 
     async def start(self) -> None:
         self.pool = await asyncpg.create_pool(
@@ -432,6 +435,109 @@ class HistoricalIndexer:
                     return "cancel"
                 return str(state["status"])
 
+    def admin_chat_ids(self) -> list[str]:
+        return list(dict.fromkeys(
+            value.strip() for value in os.environ.get("ADMIN_IDS", "").split(",") if value.strip()
+        ))
+
+    async def start_progress_notifications(self, job: asyncpg.Record, anchor: int) -> None:
+        self.progress_state = {
+            "job_id": int(job["id"]),
+            "source_chat_id": str(job["source_chat_id"]),
+            "anchor": anchor,
+            "current_message_id": int(job["last_processed_message_id"] or 0),
+            "status": "Running",
+            "detail": "Preparing first batch",
+        }
+        text = await self.render_progress_text()
+        for chat_id in self.admin_chat_ids():
+            try:
+                sent = await self.api_call("sendMessage", {
+                    "chat_id": chat_id, "text": text, "disable_web_page_preview": True,
+                })
+                self.progress_messages.append({
+                    "chat_id": chat_id, "message_id": int(sent["message_id"]),
+                })
+            except Exception as exc:
+                LOG.warning("Could not start historical progress notification for %s: %s", chat_id, exc)
+        if self.progress_messages:
+            self.progress_task = asyncio.create_task(self.progress_notification_loop())
+
+    async def render_progress_text(self) -> str:
+        assert self.pool
+        job_id = int(self.progress_state["job_id"])
+        row = await self.pool.fetchrow(
+            """
+            SELECT scanned_count,indexed_count,skipped_count,failed_count,duplicate_count,
+                   last_processed_message_id,status
+            FROM public.historical_index_jobs WHERE id=$1
+            """, job_id,
+        )
+        if not row:
+            return f"Historical indexing\nJob: #{job_id}\nStatus: {self.progress_state.get('status', 'Unknown')}"
+        anchor = max(1, int(self.progress_state.get("anchor") or 1))
+        current_id = int(self.progress_state.get("current_message_id") or row["last_processed_message_id"] or 0)
+        percent = min(100.0, max(0.0, current_id / anchor * 100))
+        detail = str(self.progress_state.get("detail") or "Scanning channel")
+        status = str(self.progress_state.get("status") or row["status"])
+        return (
+            "🗂 Historical Indexer\n"
+            f"Job: #{job_id}\n"
+            f"Status: {status}\n"
+            f"Progress: {percent:.1f}% ({current_id:,} / {anchor:,} message IDs)\n"
+            f"Videos indexed: {int(row['indexed_count'] or 0):,}\n"
+            f"Duplicates skipped: {int(row['duplicate_count'] or 0):,}\n"
+            f"Unavailable: {int(row['skipped_count'] or 0):,}\n"
+            f"Errors: {int(row['failed_count'] or 0):,}\n"
+            f"Checkpoint: {int(row['last_processed_message_id'] or 0):,}\n"
+            f"Current: {current_id:,}\n"
+            f"Activity: {detail}\n"
+            "Auto-refresh: every 10 seconds"
+        )
+
+    async def edit_progress_notifications(self) -> None:
+        if not self.progress_messages:
+            return
+        try:
+            text = await self.render_progress_text()
+        except Exception:
+            LOG.exception("Could not render historical indexer progress")
+            return
+        for item in list(self.progress_messages):
+            try:
+                await self.api_call("editMessageText", {
+                    "chat_id": item["chat_id"],
+                    "message_id": item["message_id"],
+                    "text": text,
+                    "disable_web_page_preview": True,
+                })
+            except BotApiError as exc:
+                if "message is not modified" not in str(exc).lower():
+                    LOG.warning("Could not edit historical progress message: %s", exc)
+            except Exception as exc:
+                LOG.warning("Could not edit historical progress message: %s", exc)
+
+    async def progress_notification_loop(self) -> None:
+        try:
+            while True:
+                await asyncio.sleep(10)
+                await self.edit_progress_notifications()
+        except asyncio.CancelledError:
+            raise
+
+    async def finish_progress_notifications(self, status: str, detail: str = "") -> None:
+        self.progress_state["status"] = status
+        if detail:
+            self.progress_state["detail"] = detail
+        if self.progress_task:
+            self.progress_task.cancel()
+            try:
+                await self.progress_task
+            except asyncio.CancelledError:
+                pass
+            self.progress_task = None
+        await self.edit_progress_notifications()
+
     async def process_job(self, job: asyncpg.Record) -> None:
         assert self.pool
         job_id = int(job["id"])
@@ -454,6 +560,7 @@ class HistoricalIndexer:
             source_member = await self.api_call("getChatMember", {"chat_id": source_chat_id, "user_id": self.bot_id})
             if source_member.get("status") not in ("administrator", "creator"):
                 raise RuntimeError("The Admin Bot must be an administrator in the source channel before forwarding history.")
+            await self.start_progress_notifications(job, anchor)
             while cursor <= anchor and not self.stop_event.is_set():
                 lower = cursor
                 upper = min(anchor, cursor + self.batch_size - 1)
@@ -467,6 +574,8 @@ class HistoricalIndexer:
                 # Never burst-forward a multi-message batch into the dump channel.
                 # One message per API call with a conservative per-message interval.
                 for message_id in missing_ids:
+                    self.progress_state["current_message_id"] = message_id
+                    self.progress_state["detail"] = f"Forwarding source post {message_id:,}"
                     try:
                         forwarded_message = await self.api_call(
                             "forwardMessage",
@@ -502,6 +611,11 @@ class HistoricalIndexer:
                 skipped = unavailable
                 next_cursor = upper
                 state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0, duplicates)
+                self.progress_state["current_message_id"] = next_cursor
+                self.progress_state["detail"] = (
+                    f"Batch {lower:,}–{upper:,} complete · {sent:,} new forwards · "
+                    f"{duplicates:,} already indexed"
+                )
                 LOG.info(
                     "Historical batch complete | job_id=%s | range=%s..%s | existing=%s | forwarded=%s | unavailable=%s | repaired_parts=%s | delay=%.1fs",
                     job_id, lower, upper, duplicates, sent, unavailable, repaired, self.forward_delay,
@@ -509,30 +623,30 @@ class HistoricalIndexer:
                 cursor = upper + 1
                 if state == "cancel":
                     await self.finish_job(job_id, "cancelled")
+                    await self.finish_progress_notifications("Cancelled", "Cancellation requested")
                     return
                 if state == "paused":
                     await self.release_job(job_id)
+                    await self.finish_progress_notifications("Paused", "Paused by admin; checkpoint saved")
                     return
                 if state != "running":
                     return
 
             if self.stop_event.is_set():
                 await self.release_job(job_id)
+                await self.finish_progress_notifications("Paused", "Worker stopped; checkpoint saved for resume")
                 return
             await self.finish_job(job_id, "completed")
             LOG.info("Bot API historical job completed | job_id=%s", job_id)
-            total_forwarded = await self.pool.fetchval(
-                "SELECT indexed_count FROM public.historical_index_jobs WHERE id=$1", job_id
-            )
-            await self.notify_admins(
-                f"✅ Historical forwarding completed\nJob: #{job_id}\nSource: {source_chat_id}\nForwarded: {int(total_forwarded or 0)}"
-            )
+            await self.finish_progress_notifications("Completed", "Historical indexing finished successfully")
         except Exception as exc:
             LOG.exception("Bot API historical job failed | job_id=%s", job_id)
             await self.fail_job(job_id, str(exc)[:2000])
-            await self.notify_admins(
-                f"❌ Historical forwarding failed\nJob: #{job_id}\nSource: {source_chat_id}\nError: {str(exc)[:900]}"
-            )
+            await self.finish_progress_notifications("Failed", str(exc)[:500])
+            if not self.progress_messages:
+                await self.notify_admins(
+                    f"❌ Historical forwarding failed\nJob: #{job_id}\nSource: {source_chat_id}\nError: {str(exc)[:900]}"
+                )
 
     async def release_job(self, job_id: int) -> None:
         assert self.pool
