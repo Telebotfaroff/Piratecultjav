@@ -1379,14 +1379,14 @@ deliveryBot?.command('start', async (ctx) => {
     const parts = ctx.message.text.trim().split(/\\s+/).slice(1);
     try {
       // Keep the original two-number command working, while also allowing one-plan edits.
-      if (parts.length === 2 && /^\\d+$/.test(parts[0]) && /^\\d+$/.test(parts[1])) {
+      if (parts.length === 2 && /^\d+$/.test(parts[0]) && /^\d+$/.test(parts[1])) {
         const free = Number(parts[0]);
         const semiPremium = Number(parts[1]);
         if (![free, semiPremium].every(value => Number.isInteger(value) && value >= 0 && value <= 100000)) {
           return ctx.reply('Usage: /setquota <free_limit> <semi_premium_limit>\nExample: /setquota 20 40');
         }
         await setDownloadQuotaSettings({ free, semi_premium: semiPremium });
-      } else if (parts.length === 2 && /^(free|semi_premium)$/i.test(parts[0]) && /^\\d+$/.test(parts[1])) {
+      } else if (parts.length === 2 && /^(free|semi_premium)$/i.test(parts[0]) && /^\d+$/.test(parts[1])) {
         const plan = parts[0].toLowerCase() as 'free' | 'semi_premium';
         const value = Number(parts[1]);
         if (!Number.isInteger(value) || value < 0 || value > 100000) {
@@ -1712,7 +1712,7 @@ deliveryBot?.command('start', async (ctx) => {
       await setSetting('notification_join_premium_channel', '');
       return ctx.reply('🔕 User and Premium notifications disabled.');
     }
-    if (!/^-?\\d+$/.test(value)) return ctx.reply('Usage: /setjoinchannel <channel_id> or /setjoinchannel off');
+    if (!/^-?\d+$/.test(value)) return ctx.reply('Usage: /setjoinchannel <channel_id> or /setjoinchannel off');
     return configureNotificationChannel(ctx, 'join', value);
   });
 
@@ -1723,7 +1723,7 @@ deliveryBot?.command('start', async (ctx) => {
       await setSetting('notification_not_found_channel', '');
       return ctx.reply('🔕 Not-found notifications disabled.');
     }
-    if (!/^-?\\d+$/.test(value)) return ctx.reply('Usage: /setnotfoundchannel <channel_id> or /setnotfoundchannel off');
+    if (!/^-?\d+$/.test(value)) return ctx.reply('Usage: /setnotfoundchannel <channel_id> or /setnotfoundchannel off');
     return configureNotificationChannel(ctx, 'notfound', value);
   });
 
@@ -1736,7 +1736,7 @@ deliveryBot?.command('start', async (ctx) => {
     const [status, sources, recentJobs] = await Promise.all([
       getHistoricalIndexerStatus(), listHistoricalSources(8), listRecentHistoricalJobs(5),
     ]);
-    const activeJob = recentJobs.find(job => job.status === 'running' || job.status === 'queued');
+    const activeJob = recentJobs.find(job => job.status === 'running' || job.status === 'queued' || job.status === 'paused');
     const sourceLines = sources.length
       ? sources.map((source, index) =>
           `${index + 1}. ${escapeHtml(source.title || source.source_username || source.source_chat_id)} · ${source.is_active ? '🟢' : '⚪'}`
@@ -1759,13 +1759,13 @@ deliveryBot?.command('start', async (ctx) => {
       : 'No indexing jobs yet.';
     const dumpId = String(config.dumpChatId || '').trim();
     const internalId = dumpId.replace(/^-100/, '');
-    const dumpUrl = /^-100\\d+$/.test(dumpId) ? `https://t.me/c/${internalId}` : `https://t.me/${dumpId.replace(/^@/, '')}`;
+    const dumpUrl = /^-100\d+$/.test(dumpId) ? `https://t.me/c/${internalId}` : `https://t.me/${dumpId.replace(/^@/, '')}`;
     const body =
       '🕘 <b>HISTORICAL INDEXER</b>\n━━━━━━━━━━━━━━━━━━━━\n\n' +
       '⚙️ Status: <b>' + (status.enabled ? '🟢 ENABLED' : '⏸ STOPPED') + '</b>\n' +
       '📡 Sources: <b>' + sources.length + '</b>\n' +
       '⏳ Queued: <b>' + status.queued + '</b> · 🔄 Running: <b>' + status.running + '</b>\n' +
-      '⏸ Paused: <b>' + status.paused + '</b> · ❌ Failed: <b>' + status.failed + '</b>\n' +
+      '⏸ Paused: <b>' + status.paused + '</b> · ❌ Failed: <b>' + status.failed + '</b> · 🛑 Cancelled: <b>' + status.cancelled + '</b>\n' +
       '✅ Completed: <b>' + status.completed + '</b> · 📦 Total: <b>' + status.total + '</b>\n\n' +
       '<b>Source channels</b>\n' + sourceLines.join('\n') + '\n\n' +
       '<b>Recent indexing jobs</b>\n' + jobLines + '\n\n' +
@@ -1840,7 +1840,7 @@ deliveryBot?.command('start', async (ctx) => {
     }
   });
 
-  controllerBot.action(/^admin:history:cancel:(\\d+)$/, async (ctx) => {
+  controllerBot.action(/^admin:history:cancel:(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
       const jobId = Number(ctx.match[1]);
@@ -2306,7 +2306,7 @@ deliveryBot?.command('start', async (ctx) => {
     }
   });
 
-  controllerBot.action(/^admin:quota:save:(free|semi_premium):(\\d+)$/, async (ctx) => {
+  controllerBot.action(/^admin:quota:save:(free|semi_premium):(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.');
     const plan = ctx.match[1] as 'free' | 'semi_premium';
     const value = Number(ctx.match[2]);
@@ -3690,7 +3690,7 @@ deliveryBot?.command('start', async (ctx) => {
       }
       const type = session.payload?.type === 'notfound' ? 'notfound' : 'join';
       let channelId = '';
-      if ('text' in ctx.message && /^-?\\d+$/.test(ctx.message.text.trim())) {
+      if ('text' in ctx.message && /^-?\d+$/.test(ctx.message.text.trim())) {
         channelId = ctx.message.text.trim();
       } else if ('forward_origin' in ctx.message && ctx.message.forward_origin?.type === 'channel') {
         channelId = String(ctx.message.forward_origin.chat.id);
@@ -3762,7 +3762,7 @@ deliveryBot?.command('start', async (ctx) => {
       }
       if (session.step === 'awaiting_days') {
         const days = Number(input);
-        if (!/^\\d+$/.test(input) || !Number.isInteger(days) || days < 1 || days > 3650) {
+        if (!/^\d+$/.test(input) || !Number.isInteger(days) || days < 1 || days > 3650) {
           return ctx.reply('❌ Send a whole number from 1 to 3650 days, or /cancel.');
         }
         await setAdminSession(ctx.from.id, 'promo_create', 'awaiting_uses', { ...payload, days });
@@ -3773,7 +3773,7 @@ deliveryBot?.command('start', async (ctx) => {
       }
       if (session.step === 'awaiting_uses') {
         const maxUses = input === '-' ? null : Number(input);
-        if (maxUses !== null && (!/^\\d+$/.test(input) || !Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 1000000)) {
+        if (maxUses !== null && (!/^\d+$/.test(input) || !Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 1000000)) {
           return ctx.reply('❌ Send a number from 1 to 1000000, or - for unlimited uses.');
         }
         await setAdminSession(ctx.from.id, 'promo_create', 'awaiting_expiry', { ...payload, maxUses });
