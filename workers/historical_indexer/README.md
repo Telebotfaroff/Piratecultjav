@@ -11,7 +11,8 @@ This worker imports channel history using the same Telegram Bot API controller b
 - `ADMIN_IDS`: existing comma-separated Telegram admin IDs, used for completion/failure notifications.
 - `INDEXER_WORKER_ID` (optional): worker label.
 - `POLL_INTERVAL_SECONDS` (optional, default 5).
-- `BATCH_SIZE` (optional, default 50, maximum 100).
+- `BATCH_SIZE` (optional, default 20, maximum 25). Controls how many source IDs are checked per database checkpoint, not how many posts are forwarded in one request.
+- `FORWARD_DELAY_SECONDS` (optional, default 3.2; minimum 3.1). Delay between individual forwards. Keep this conservative; do not lower it to accelerate a large import.
 
 No `API_ID`, `API_HASH`, `SESSION_ENCRYPTION_KEY`, `PYROGRAM_SESSION_STRING`, or Telegram user session is required.
 
@@ -28,12 +29,16 @@ The forwarded post provides the source channel ID and the newest message ID to s
 
 ## Job behaviour
 
-- Uses Bot API `forwardMessages` batches (up to 100 IDs per request).
+- Checks each batch against `media_source_refs` first and skips source message IDs already indexed.
+- Forwards only missing IDs, one `forwardMessage` request at a time, with a default 3.2-second gap (about 18.75 forwards/minute).
+- Honors Telegram's exact `retry_after` flood-wait value plus a safety second; it never truncates a long flood wait.
+- Stores text-only posts as `media_type='other'` references as well, preventing repeat scans from forwarding them again.
+- Repairs multipart code/part fields and recalculates part-group counts from captions already stored in PostgreSQL without contacting Telegram again.
 - Includes the forwarded anchor post in the import.
 - Forwards all available post types, including text and media.
 - Saves media metadata and bot-scoped file IDs to `media_source_refs` and `media_bot_refs`.
 - Uses the existing job leases, checkpoints, pause/resume controls, retry policy, and source/message uniqueness.
-- Progress is checkpointed after each batch; an interrupted batch can be retried.
+- Progress is checkpointed after each batch; an interrupted batch can be retried. Batch size is capped at 25 so the worker can renew its lease before it expires.
 - The worker does not auto-discover new posts for old sources. To start a fresh scan, forward a newer post from that source again after the previous job completes.
 
 ## Important limitations
