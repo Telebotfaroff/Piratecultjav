@@ -16,7 +16,7 @@ import { getSetting, setSetting } from '../services/settings.ts';
 import { addDeliveryBot, getDeliveryBots, getActiveDeliveryBotId, selectDeliveryBot, replaceActiveDeliveryBot, removeDeliveryBot } from '../services/deliveryBots.ts';
 import { classifyTelegramError, isRetryableTelegramError, withTelegramRetry } from '../services/telegramErrors.ts';
 import { recordVideoDeliveryEvent, getVideoDeliveryAnalytics } from '../services/videoAnalytics.ts';
-import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchResults, showAdminVideoEditMenu, sendReferralLeaderboard, sendUserPlan, sendReferralInfo, escapeHtml, handleSearchQuery, showForceSubAdminMenu, showAdminSettings, formatTimer } from './helpers.ts';
+import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchResults, showAdminVideoEditMenu, sendReferralLeaderboard, sendUserPlan, sendReferralInfo, escapeHtml, handleSearchQuery, deliverMediaPartGroup, showForceSubAdminMenu, showAdminSettings, formatTimer } from './helpers.ts';
 import { registerPaymentEvents } from './events/payments.ts';
 import { getActiveBotRole as getStoredActiveBotRole, setActiveBotRole } from './state.ts';
 import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePremiumPackage, sendPremiumStore, sendPremiumInvoice } from './premium.ts';
@@ -3063,6 +3063,12 @@ deliveryBot?.command('start', async (ctx) => {
     );
   });
 
+  // Multipart collection delivery. The search result button uses this callback.
+  deliveryBot?.action(/^downloadparts:([0-9a-f-]+)$/i, async (ctx) => {
+    await ctx.answerCbQuery('Preparing all parts…');
+    return deliverMediaPartGroup(deliveryBot!, ctx, ctx.match[1]);
+  });
+
   // 8. Video download callback query
   deliveryBot?.action(/^download:(.+)$/, async (ctx) => {
     const identifier = ctx.match[1];
@@ -3247,6 +3253,31 @@ deliveryBot?.command('start', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.');
     await ctx.answerCbQuery('Closed.');
     return ctx.deleteMessage().catch(() => undefined);
+  });
+
+  // Recheck membership and resume the search that was blocked by force-sub.
+  deliveryBot?.action(/^check_sub:search:(.+)$/, async (ctx) => {
+    await ctx.answerCbQuery('Checking membership…');
+    if (!ctx.from) return;
+    try {
+      const forceSub = await checkUserForceSub(deliveryBot!, ctx.from.id);
+      if (forceSub.passed) {
+        let query = ctx.match[1];
+        try { query = decodeURIComponent(query); } catch { /* keep original query */ }
+        return handleSearchQuery(ctx, query, 0);
+      }
+      const rows: any[] = forceSub.missingChannels.map(ch => [
+        Markup.button.url(
+          ch.request_mode ? '📨 Request to Join ' + ch.title : 'Join ' + ch.title,
+          ch.invite_link || 'https://t.me/' + ch.channel_id.replace('@', ''),
+        ),
+      ]);
+      rows.push([Markup.button.callback('🔄 Check Again', 'check_sub:search:' + ctx.match[1])]);
+      return ctx.reply('⚠️ You still need to join the required channel(s).', { parse_mode: 'HTML', ...Markup.inlineKeyboard(rows) });
+    } catch (err) {
+      console.error('[ForceSub] Search membership recheck failed:', err);
+      return ctx.reply('⚠️ Membership verification is temporarily unavailable. Please try again.');
+    }
   });
 
   // 9. Force-sub membership recheck
