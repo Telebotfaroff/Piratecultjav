@@ -10,9 +10,15 @@ let workerRestartTimer = null;
 let shuttingDown = false;
 let restartDelayMs = 5000;
 
+const activeRole = String(process.env.ACTIVE_BOT || 'primary').trim().toLowerCase();
+const controllerToken = process.env.HISTORICAL_INDEXER_BOT_TOKEN ||
+  (activeRole === 'backup'
+    ? (process.env.BACKUP_BOT_TOKEN || process.env.BOT_TOKEN)
+    : (process.env.BOT_TOKEN || process.env.BACKUP_BOT_TOKEN));
+
 const hasIndexerConfig = Boolean(
   process.env.DATABASE_URL &&
-  process.env.HISTORICAL_INDEXER_BOT_TOKEN &&
+  controllerToken &&
   process.env.DUMP_CHAT_ID
 );
 
@@ -21,7 +27,7 @@ function startIndexer() {
   console.log('[Supervisor] Starting Bot API historical indexer worker.');
   worker = spawn(process.env.PYTHON_BIN || 'python3', ['workers/historical_indexer/main.py'], {
     stdio: 'inherit',
-    env: process.env,
+    env: { ...process.env, HISTORICAL_INDEXER_BOT_TOKEN: controllerToken },
   });
 
   worker.once('error', (error) => {
@@ -51,7 +57,7 @@ if (hasIndexerConfig) {
   startIndexer();
 } else {
   console.warn(
-    '[Supervisor] Historical indexer not started: set DATABASE_URL, HISTORICAL_INDEXER_BOT_TOKEN and DUMP_CHAT_ID.',
+    '[Supervisor] Historical indexer not started: set DATABASE_URL, BOT_TOKEN (or BACKUP_BOT_TOKEN) and DUMP_CHAT_ID.',
   );
 }
 
