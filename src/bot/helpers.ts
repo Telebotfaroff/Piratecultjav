@@ -258,7 +258,7 @@ async function deliverVideoToUser(bot: Telegraf, ctx: any, identifier: string, s
   }
 }
 
-export async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: string) {
+async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: string) {
   if(!ctx.from||!ctx.chat)return;
   let reserved=false;let reservationId:string|null=null;let sent=0;
   try {
@@ -272,7 +272,7 @@ export async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: st
     }
     if(!isAdmin(ctx.from.id)){
       const fs=await checkUserForceSub(bot,ctx.from.id);
-      if(!fs.passed){const rows=fs.missingChannels.map(ch=>[Markup.button.url(ch.request_mode?'📨 Request to Join '+ch.title:'Join '+ch.title,ch.invite_link||'https://t.me/'+ch.channel_id.replace('@',''))]);rows.push([Markup.button.callback('🔄 Check Again / Download All Parts',`downloadparts:${groupId}`)]);return ctx.reply('🔒 Join the required channel(s), then tap Download All Parts again.',Markup.inlineKeyboard(rows));}
+      if(!fs.passed){const rows:any[]=fs.missingChannels.map(ch=>[Markup.button.url(ch.request_mode?'📨 Request to Join '+ch.title:'Join '+ch.title,ch.invite_link||'https://t.me/'+ch.channel_id.replace('@',''))]);rows.push([Markup.button.callback('🔄 Check Again / Download All Parts',`downloadparts:${groupId}`)]);return ctx.reply('🔒 Join the required channel(s), then tap Download All Parts again.',Markup.inlineKeyboard(rows));}
       reservationId=randomUUID();const allowance=await consumeVideoDownload(ctx.from.id,reservationId);
       if(!allowance.allowed)return ctx.reply('🚫 Daily video limit reached.');reserved=true;
     }
@@ -504,7 +504,10 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
     const multipartCodes = new Set(matchingPartGroups.flatMap(group =>
       extractCodes(`${group.group_key} ${group.title || ''}`)
     ));
-    const videos = catalogVideos.filter(video => !multipartCodes.has(normalizeCode(video.normalized_code || video.code)));
+    const videos = catalogVideos.filter(video => {
+      const code = normalizeCode(video.normalized_code || video.code);
+      return !code || !multipartCodes.has(code);
+    });
     const total = Math.max(0, catalogTotal - (catalogVideos.length - videos.length));
 
     if (videos.length === 0 && partGroups.length === 0) {
