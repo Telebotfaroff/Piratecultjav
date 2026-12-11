@@ -44,6 +44,25 @@ export async function pauseHistoricalIndexer(): Promise<void> {
   if (error) throw new Error(`Failed pausing historical jobs: ${error.message}`);
 }
 
+export async function cancelHistoricalIndexer(jobId?: number): Promise<{ cancelled: number; stopping: number }> {
+  const supabase = getSupabase();
+  const now = new Date().toISOString();
+  let queuedQuery = supabase.from('historical_index_jobs')
+    .update({ status: 'cancelled', cancel_requested: true, lease_owner: null, lease_expires_at: null, finished_at: now, updated_at: now })
+    .in('status', ['queued', 'paused']);
+  let runningQuery = supabase.from('historical_index_jobs')
+    .update({ cancel_requested: true, updated_at: now })
+    .eq('status', 'running');
+  if (jobId !== undefined) {
+    queuedQuery = queuedQuery.eq('id', jobId);
+    runningQuery = runningQuery.eq('id', jobId);
+  }
+  const [queued, running] = await Promise.all([queuedQuery.select('id'), runningQuery.select('id')]);
+  if (queued.error) throw new Error(`Failed cancelling queued historical jobs: ${queued.error.message}`);
+  if (running.error) throw new Error(`Failed stopping running historical jobs: ${running.error.message}`);
+  return { cancelled: queued.data?.length ?? 0, stopping: running.data?.length ?? 0 };
+}
+
 export async function resumeHistoricalIndexer(): Promise<void> {
   const supabase = getSupabase();
   const { error } = await supabase
@@ -67,6 +86,11 @@ export interface RecentHistoricalJob {
   scanned_count: number;
   indexed_count: number;
   failed_count: number;
+  duplicate_count: number;
+  skipped_count: number;
+  last_processed_message_id: number;
+  end_message_id: number | null;
+  cancel_requested: boolean;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -75,7 +99,7 @@ export interface RecentHistoricalJob {
 export async function listRecentHistoricalJobs(limit = 5): Promise<RecentHistoricalJob[]> {
   const { data, error } = await getSupabase()
     .from('historical_index_jobs')
-    .select('id, source_chat_id, status, scanned_count, indexed_count, failed_count, error, created_at, updated_at')
+    .select('id, source_chat_id, status, scanned_count, indexed_count, failed_count, duplicate_count, skipped_count, last_processed_message_id, end_message_id, cancel_requested, error, created_at, updated_at')
     .order('created_at', { ascending: false })
     .limit(Math.min(Math.max(limit, 1), 20));
   if (error) throw new Error(`Failed loading recent historical jobs: ${error.message}`);
