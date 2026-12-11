@@ -183,6 +183,51 @@ class HistoricalIndexer:
                     self.worker_id,
                 )
 
+    @staticmethod
+    def multipart_identity(caption: str, code: str | None) -> str:
+        # Code alone is not a safe identity: the same code can have different
+        # editions/titles in one source channel. Keep the normalized title too.
+        clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
+        identity = f"{(code or '').upper()}|{clean_title}"
+        return identity[:240]
+
+    async def resolve_part_group_key(
+        self, connection: asyncpg.Connection, source_chat_id: str,
+        identity_key: str, part_number: int, source_message_id: int,
+    ) -> str:
+        # Part 1 starts a distinct upload instance. Later parts join the newest
+        # matching instance that does not already contain that part number.
+        if part_number == 1:
+            group_key = f"{identity_key[:150]}|m{source_message_id}"[:180]
+            await connection.execute(
+                """
+                INSERT INTO public.media_part_groups
+                  (source_chat_id,group_key,identity_key,anchor_message_id,part_count,updated_at)
+                VALUES($1,$2,$3,$4,0,NOW())
+                ON CONFLICT(source_chat_id,group_key) DO NOTHING
+                """, source_chat_id, group_key, identity_key, source_message_id,
+            )
+            return group_key
+        candidate = await connection.fetchval(
+            """
+            SELECT g.group_key
+            FROM public.media_part_groups g
+            WHERE g.source_chat_id=$1 AND g.identity_key=$2
+              AND NOT EXISTS (
+                SELECT 1 FROM public.media_source_refs r
+                WHERE r.source_chat_id=g.source_chat_id
+                  AND r.part_group_key=g.group_key AND r.part_number=$3
+              )
+            ORDER BY g.anchor_message_id DESC NULLS LAST
+            LIMIT 1
+            """, source_chat_id, identity_key, part_number,
+        )
+        if candidate:
+            return str(candidate)
+        # Out-of-order/orphan part: keep it isolated rather than merging it
+        # into another release. A later reindex can reconcile it safely.
+        return f"{identity_key[:145]}|orphan{source_message_id}"[:180]
+
     async def store_forwarded_media(self, source_chat_id: str, message: dict[str, Any]) -> None:
         assert self.pool
         origin = message.get("forward_origin") or {}
@@ -201,8 +246,7 @@ class HistoricalIndexer:
         part_match = PART_PATTERN.search(caption)
         part_number = int(part_match.group(1)) if part_match else None
         part_total = int(part_match.group(2)) if part_match and part_match.group(2) else None
-        clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
-        part_key = (code_match.group(0).upper() if code_match else clean_title) if part_number else None
+        identity_key = self.multipart_identity(caption, code_match.group(0) if code_match else None) if part_number else None
         metadata = {
             "bot_api": True,
             "source_message_id": int(source_message_id),
@@ -212,6 +256,9 @@ class HistoricalIndexer:
             "source_channel_username": origin_chat.get("username"),
         }
         async with self.pool.acquire() as connection:
+            part_key = await self.resolve_part_group_key(
+                connection, canonical_chat_id, identity_key, part_number, int(source_message_id)
+            ) if part_number and identity_key else None
             inserted = await connection.fetchval(
                 """
                 INSERT INTO public.media_source_refs (
@@ -254,14 +301,16 @@ class HistoricalIndexer:
             if inserted and part_key:
                 await connection.execute(
                     """
-                    INSERT INTO public.media_part_groups(source_chat_id,group_key,title,expected_parts,part_count,updated_at)
-                    VALUES($1,$2,$3,$4,1,NOW())
+                    INSERT INTO public.media_part_groups(source_chat_id,group_key,identity_key,title,expected_parts,part_count,updated_at)
+                    VALUES($1,$2,$3,$4,$5,
+                      (SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),NOW())
                     ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
+                      title=COALESCE(EXCLUDED.title,public.media_part_groups.title),
                       expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
                       part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
                       updated_at=NOW()
                     """,
-                    canonical_chat_id, part_key[:180], caption[:180] if caption else None, part_total,
+                    canonical_chat_id, part_key[:180], identity_key, caption[:180] if caption else None, part_total,
                 )
 
     async def existing_source_message_ids(self, source_chat_id: str, message_ids: list[int]) -> set[int]:
@@ -280,60 +329,55 @@ class HistoricalIndexer:
         return {int(row["source_message_id"]) for row in rows}
 
     async def repair_existing_part_metadata(self, source_chat_id: str, message_ids: list[int]) -> int:
-        """Rebuild multipart fields from captions already stored in the database."""
+        """Rebuild multipart fields in message order, preserving upload boundaries."""
         assert self.pool
         if not message_ids:
             return 0
         rows = await self.pool.fetch(
             """
-            SELECT id,caption,code FROM public.media_source_refs
+            SELECT id,source_message_id,caption,code FROM public.media_source_refs
             WHERE source_chat_id=$1 AND source_message_id = ANY($2::bigint[])
-            """,
-            source_chat_id, message_ids,
+            ORDER BY source_message_id ASC
+            """, source_chat_id, message_ids,
         )
-        updates: list[tuple[Any, int, int | None, str, str | None]] = []
-        groups: dict[str, tuple[str | None, int | None]] = {}
-        for row in rows:
-            caption = str(row["caption"] or "")
-            part_match = PART_PATTERN.search(caption)
-            if not part_match:
-                continue
-            code_match = CODE_PATTERN.search(caption)
-            part_number = int(part_match.group(1))
-            part_total = int(part_match.group(2)) if part_match.group(2) else None
-            clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
-            group_key = (code_match.group(0).upper() if code_match else clean_title)[:180]
-            if not group_key:
-                continue
-            code = code_match.group(0).upper() if code_match else row["code"]
-            updates.append((row["id"], part_number, part_total, group_key, code))
-            groups[group_key] = (caption[:180] or None, part_total)
-        if updates:
-            async with self.pool.acquire() as connection:
-                await connection.executemany(
+        repaired = 0
+        async with self.pool.acquire() as connection:
+            for row in rows:
+                caption = str(row["caption"] or "")
+                part_match = PART_PATTERN.search(caption)
+                if not part_match:
+                    continue
+                code_match = CODE_PATTERN.search(caption)
+                code = code_match.group(0).upper() if code_match else row["code"]
+                part_number = int(part_match.group(1))
+                part_total = int(part_match.group(2)) if part_match.group(2) else None
+                identity_key = self.multipart_identity(caption, code)
+                group_key = await self.resolve_part_group_key(
+                    connection, source_chat_id, identity_key, part_number, int(row["source_message_id"])
+                )
+                await connection.execute(
                     """
                     UPDATE public.media_source_refs
-                    SET part_group_key=$4,part_number=$2,part_total=$3,
+                    SET part_group_key=$2,part_number=$3,part_total=$4,
                         code=COALESCE($5,code),updated_at=NOW()
                     WHERE id=$1
-                    """,
-                    updates,
+                    """, row["id"], group_key, part_number, part_total, code,
                 )
-                for key, (title, expected) in groups.items():
-                    await connection.execute(
-                        """
-                        INSERT INTO public.media_part_groups(source_chat_id,group_key,title,expected_parts,part_count,updated_at)
-                        VALUES($1,$2,$3,$4,
-                          (SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),NOW())
-                        ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
-                          title=COALESCE(EXCLUDED.title,public.media_part_groups.title),
-                          expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
-                          part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
-                          updated_at=NOW()
-                        """,
-                        source_chat_id, key, title, expected,
-                    )
-        return len(updates)
+                await connection.execute(
+                    """
+                    INSERT INTO public.media_part_groups
+                      (source_chat_id,group_key,identity_key,title,expected_parts,part_count,updated_at)
+                    VALUES($1,$2,$3,$4,$5,
+                      (SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),NOW())
+                    ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
+                      title=COALESCE(EXCLUDED.title,public.media_part_groups.title),
+                      expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
+                      part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
+                      updated_at=NOW()
+                    """, source_chat_id, group_key, identity_key, caption[:180] or None, part_total,
+                )
+                repaired += 1
+        return repaired
 
     async def update_progress(
         self, job: asyncpg.Record, next_message_id: int,
