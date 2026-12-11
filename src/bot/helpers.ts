@@ -274,7 +274,7 @@ export async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: st
     const parts=[...group.parts].sort((a,b)=>a.part_number-b.part_number||a.source_message_id-b.source_message_id);
     for(let i=0;i<parts.length;i++){
       await ctx.telegram.copyMessage(ctx.chat.id,parts[i].source_chat_id,Number(parts[i].source_message_id),{
-        caption:i===0?`🎬 <b>${escapeHtml(group.title||group.group_key)}</b>\\n📦 Part 1/${parts.length}\\n📢 More videos: https://t.me/piratedcult`:`📦 Part ${i+1}/${parts.length}`,
+        caption:i===0?`🎬 <b>${escapeHtml(group.title||group.group_key)}</b>\n📦 Part 1/${parts.length}\n📢 More videos: https://t.me/piratedcult`:`📦 Part ${i+1}/${parts.length}`,
         parse_mode:'HTML'
       });sent++;
     }
@@ -491,11 +491,12 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
     }
 
     const { videos: catalogVideos, total: catalogTotal } = await searchVideos(rawQuery, pageSize, offset);
-    const partGroups = page === 0 ? await searchMediaPartGroups(rawQuery, 10) : [];
+    const matchingPartGroups = await searchMediaPartGroups(rawQuery, 10);
+    const partGroups = page === 0 ? matchingPartGroups : [];
 
     // A legacy videos row may point only to the last uploaded part. Prefer the
     // multipart source group and never expose that row as a standalone download.
-    const multipartCodes = new Set(partGroups.flatMap(group =>
+    const multipartCodes = new Set(matchingPartGroups.flatMap(group =>
       extractCodes(`${group.group_key} ${group.title || ''}`)
     ));
     const videos = catalogVideos.filter(video => !multipartCodes.has(normalizeCode(video.normalized_code || video.code)));
@@ -503,7 +504,7 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
 
     if (videos.length === 0 && partGroups.length === 0) {
       await notifyNotFound(ctx, rawQuery, 'catalog search');
-      const msg = `❌ No videos found matching <b>${escapeHtml(rawQuery)}</b>.\\n\\n💡 <i>Try searching with a code (e.g. <code>ADN-001</code>, <code>ROYD-312</code>) or keyword.</i>`;
+      const msg = `❌ No videos found matching <b>${escapeHtml(rawQuery)}</b>.\n\n💡 <i>Try searching with a code (e.g. <code>ADN-001</code>, <code>ROYD-312</code>) or keyword.</i>`;
       if (ctx.callbackQuery) {
         return ctx.editMessageText(msg, { parse_mode: 'HTML' }).catch(() => ctx.reply(msg, { parse_mode: 'HTML' }));
       }
@@ -518,13 +519,13 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
 
     const keyboardButtons: any[] = [];
     if (partGroups.length) {
-      html += '🎞️ <b>Multipart collections</b>\\n<i>All parts are sent in order with one button.</i>\\n\\n';
+      html += '🎞️ <b>Multipart collections</b>\n<i>All parts are sent in order with one button.</i>\n\n';
       for (const group of partGroups) {
         const title = cleanTitle(group.title || group.group_key, group.group_key);
-        html += `📦 <b>${escapeHtml(title)}</b> · ${group.part_count}/${group.expected_parts || group.part_count} parts\\n`;
+        html += `📦 <b>${escapeHtml(title)}</b> · ${group.part_count}/${group.expected_parts || group.part_count} parts\n`;
         keyboardButtons.push([Markup.button.callback(`⬇️ Download All Parts (${group.part_count})`, `downloadparts:${group.id}`)]);
       }
-      html += '\\n';
+      html += '\n';
     }
 
     const userIsAdmin = Boolean(ctx.from && isAdmin(ctx.from.id));
