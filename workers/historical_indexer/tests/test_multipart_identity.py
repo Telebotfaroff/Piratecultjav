@@ -1,6 +1,6 @@
 import unittest
 
-from main import HistoricalIndexer
+from workers.historical_indexer.main import HistoricalIndexer
 
 
 class MultipartIdentityTests(unittest.TestCase):
