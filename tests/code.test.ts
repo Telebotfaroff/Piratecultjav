@@ -15,6 +15,11 @@ test('extracts unique normalized codes from captions', () => {
   assert.deepEqual(extractCodes('ordinary caption without a code'), []);
 });
 
+test('extracts release codes from multipart identity keys with upload anchors', () => {
+  assert.deepEqual(extractCodes('ADN-001|sample release title|m12345'), ['ADN-001']);
+  assert.deepEqual(extractCodes('ABP-978|another release|m98765'), ['ABP-978']);
+});
+
 test('removes a leading code from a title without losing the remaining title', () => {
   assert.equal(cleanTitle('ADN-001 - Sample title', 'ADN-001'), 'Sample title');
   assert.equal(cleanTitle('', 'ADN-001'), 'ADN-001');
