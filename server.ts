@@ -49,7 +49,7 @@ async function startServer() {
   if (!isProd) {
     const fs = await import('fs');
     const { createServer: createViteServer } = await import('vite');
-    const vite = await createServer({
+    const vite = await createViteServer({
       server: { middlewareMode: true, allowedHosts: true },
       appType: 'spa',
     });
