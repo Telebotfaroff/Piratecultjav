@@ -20,7 +20,7 @@ import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchRe
 import { registerPaymentEvents } from './events/payments.ts';
 import { getActiveBotRole as getStoredActiveBotRole, setActiveBotRole } from './state.ts';
 import { getPremiumPackages, savePremiumPackage, removePremiumPackage, togglePremiumPackage, sendPremiumStore, sendPremiumInvoice } from './premium.ts';
-import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, enqueueForwardedHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
+import { getHistoricalIndexerStatus, startHistoricalIndexer, pauseHistoricalIndexer, resumeHistoricalIndexer, cancelHistoricalIndexer, enqueueForwardedHistoricalSource, listHistoricalSources, listRecentHistoricalJobs } from '../services/historicalIndexing.ts';
 import { registerTelegramErrorHandler } from './middleware/errorHandler.ts';
 import { registerUserTrackingMiddleware } from './middleware/userTracking.ts';
 import { issueAdminWebLoginToken } from '../services/adminWebAuth.ts';
@@ -1733,77 +1733,128 @@ deliveryBot?.command('start', async (ctx) => {
   });
 
   async function showHistoricalIndexer(ctx: any, edit = true) {
-    const [status, sources, recentJobs] = await Promise.all([getHistoricalIndexerStatus(), listHistoricalSources(8), listRecentHistoricalJobs(5)]);
+    const [status, sources, recentJobs] = await Promise.all([
+      getHistoricalIndexerStatus(), listHistoricalSources(8), listRecentHistoricalJobs(5),
+    ]);
+    const activeJob = recentJobs.find(job => job.status === 'running' || job.status === 'queued');
     const sourceLines = sources.length
-      ? sources.map((source, index) => `${index + 1}. ${escapeHtml(source.title || source.source_username || source.source_chat_id)} · ${source.is_active ? 'Active' : 'Off'}`)
+      ? sources.map((source, index) =>
+          `${index + 1}. ${escapeHtml(source.title || source.source_username || source.source_chat_id)} · ${source.is_active ? '🟢' : '⚪'}`
+        )
       : ['No source channels added yet.'];
-    const text =
+    const jobLines = recentJobs.length
+      ? recentJobs.map(job => {
+          const icon = job.status === 'completed' ? '✅' : job.status === 'failed' ? '❌' :
+            job.status === 'running' ? '🔄' : job.status === 'paused' ? '⏸' :
+            job.status === 'cancelled' ? '🛑' : '⏳';
+          const anchor = Number(job.end_message_id || 0);
+          const current = Number(job.last_processed_message_id || 0);
+          const percent = anchor > 0 ? Math.min(100, current / anchor * 100).toFixed(1) : '0.0';
+          return `${icon} <b>#${job.id}</b> · ${escapeHtml(job.status)}` +
+            `\n   Scanned ${job.scanned_count.toLocaleString()} · Indexed ${job.indexed_count.toLocaleString()}` +
+            `\n   Duplicate ${job.duplicate_count.toLocaleString()} · Skipped ${job.skipped_count.toLocaleString()} · Errors ${job.failed_count.toLocaleString()}` +
+            (job.status === 'running' ? `\n   Progress: ${percent}% · Message ${current.toLocaleString()}/${anchor.toLocaleString()}` : '') +
+            (job.error ? `\n   ⚠️ ${escapeHtml(job.error.slice(0, 140))}` : '');
+        }).join('\n')
+      : 'No indexing jobs yet.';
+    const dumpId = String(config.dumpChatId || '').trim();
+    const internalId = dumpId.replace(/^-100/, '');
+    const dumpUrl = /^-100\\d+$/.test(dumpId) ? `https://t.me/c/${internalId}` : `https://t.me/${dumpId.replace(/^@/, '')}`;
+    const body =
       '🕘 <b>HISTORICAL INDEXER</b>\n━━━━━━━━━━━━━━━━━━━━\n\n' +
-      '⚙️ Control: <b>' + (status.enabled ? '🟢 ENABLED' : '⏸ PAUSED') + '</b>\n' +
+      '⚙️ Status: <b>' + (status.enabled ? '🟢 ENABLED' : '⏸ STOPPED') + '</b>\n' +
+      '📡 Sources: <b>' + sources.length + '</b>\n' +
       '⏳ Queued: <b>' + status.queued + '</b> · 🔄 Running: <b>' + status.running + '</b>\n' +
       '⏸ Paused: <b>' + status.paused + '</b> · ❌ Failed: <b>' + status.failed + '</b>\n' +
       '✅ Completed: <b>' + status.completed + '</b> · 📦 Total: <b>' + status.total + '</b>\n\n' +
       '<b>Source channels</b>\n' + sourceLines.join('\n') + '\n\n' +
-      '<b>Recent historical jobs</b>\n' +
-      (recentJobs.length ? recentJobs.map(job =>
-        (job.status === 'completed' ? '✅' : job.status === 'failed' ? '❌' : job.status === 'running' ? '🔄' : job.status === 'paused' ? '⏸' : '⏳') +
-        ' #' + job.id + ' · ' + escapeHtml(job.source_chat_id) + ' · ' + escapeHtml(job.status) +
-        '\n   Scanned ' + job.scanned_count + ' · Indexed ' + job.indexed_count + ' · Errors ' + job.failed_count +
-        (job.error ? '\n   ❌ ' + escapeHtml(job.error.slice(0, 180)) : '')
-      ).join('\n') : 'No historical jobs yet.') + '\n\n' +
-      '<i>Forward a recent post to start a Bot API scan backwards into the dump channel.</i>';
-    const keyboard = Markup.inlineKeyboard([
-      [Markup.button.callback('➕ Add Channel', 'admin:history:add'), Markup.button.callback('📋 Sources', 'admin:history:sources')],
-      [Markup.button.callback('▶️ Start', 'admin:history:start'), Markup.button.callback('⏸ Pause', 'admin:history:pause')],
-      [Markup.button.callback('⏯ Resume paused', 'admin:history:resume')],
-      [Markup.button.callback('🔄 Refresh', 'admin:history'), Markup.button.callback('⬅️ Admin Center', 'settings:main')],
-    ]);
+      '<b>Recent indexing jobs</b>\n' + jobLines + '\n\n' +
+      '<i>Forward the latest post from a source channel when adding it. The worker scans older message IDs in original order and forwards available posts to the dump channel.</i>';
+    const rows: any[] = [
+      [Markup.button.callback('➕ Add source channel', 'admin:history:add'), Markup.button.url('📂 View dump channel', dumpUrl)],
+    ];
+    if (status.enabled) {
+      rows.push([Markup.button.callback('🛑 Stop indexing', 'admin:history:stop')]);
+    } else {
+      rows.push([Markup.button.callback('▶️ Start indexing', 'admin:history:start')]);
+    }
+    if (activeJob) rows.push([Markup.button.callback('❌ Cancel current job #' + activeJob.id, 'admin:history:cancel:' + activeJob.id)]);
+    rows.push([Markup.button.callback('📋 Manage source channels', 'admin:history:sources')]);
+    rows.push([Markup.button.callback('🔄 Refresh', 'admin:history'), Markup.button.callback('⬅️ Admin Center', 'settings:main')]);
+    const keyboard = Markup.inlineKeyboard(rows);
     if (edit && ctx.callbackQuery) {
       try {
-        return await ctx.editMessageText(text, { parse_mode: 'HTML', ...keyboard });
+        return await ctx.editMessageText(body, { parse_mode: 'HTML', ...keyboard });
       } catch (error) {
-        // Telegram returns 400 when the screen already has identical text and buttons.
-        // Treat this as a successful no-op so Refresh does not show a false error.
         if (error instanceof Error && /message is not modified/i.test(error.message)) return;
         throw error;
       }
     }
-    return ctx.reply(text, { parse_mode: 'HTML', ...keyboard });
+    return ctx.reply(body, { parse_mode: 'HTML', ...keyboard });
   }
 
   controllerBot.command('history', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
     try { return await showHistoricalIndexer(ctx, false); }
-    catch (error) { return ctx.reply('❌ Could not load historical indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' }); }
+    catch (error) {
+      return ctx.reply('❌ Could not load historical indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
+    }
   });
 
-  controllerBot.command('historystart', async (ctx) => {
-    if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
+  controllerBot.action('admin:history', async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.');
+    await ctx.answerCbQuery();
+    try { return await showHistoricalIndexer(ctx); }
+    catch (error) {
+      return ctx.reply('❌ Could not load historical indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
+    }
+  });
+
+  controllerBot.action('admin:history:start', async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
       await startHistoricalIndexer();
-      return showHistoricalIndexer(ctx, false);
+      await ctx.answerCbQuery('Indexing started.');
+      return showHistoricalIndexer(ctx);
     } catch (error) {
-      return ctx.reply('❌ Could not start indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
+      await ctx.answerCbQuery('Could not start indexing.', { show_alert: true });
+      return ctx.reply('❌ ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
     }
   });
 
-  controllerBot.command('historypause', async (ctx) => {
-    if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
+  controllerBot.action('admin:history:stop', async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
+      const result = await cancelHistoricalIndexer();
       await pauseHistoricalIndexer();
+      await ctx.answerCbQuery('Stop requested. Current batch will checkpoint first.');
+      await ctx.reply(
+        '🛑 <b>Historical indexing stopped</b>\n\nQueued jobs cancelled: <b>' + result.cancelled +
+        '</b>\nRunning jobs stopping after the current batch: <b>' + result.stopping + '</b>',
+        { parse_mode: 'HTML' },
+      );
       return showHistoricalIndexer(ctx, false);
     } catch (error) {
-      return ctx.reply('❌ Could not pause indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
+      await ctx.answerCbQuery('Could not stop indexing.', { show_alert: true });
+      return ctx.reply('❌ ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
     }
   });
 
-  controllerBot.command('historyresume', async (ctx) => {
-    if (!isAdmin(ctx.from?.id)) return ctx.reply('Unauthorized: Admin access required.');
+  controllerBot.action(/^admin:history:cancel:(\\d+)$/, async (ctx) => {
+    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
-      await resumeHistoricalIndexer();
+      const jobId = Number(ctx.match[1]);
+      const result = await cancelHistoricalIndexer(jobId);
+      await ctx.answerCbQuery('Cancellation requested.');
+      await ctx.reply(
+        '❌ <b>Job #' + jobId + '</b>\n\nQueued/paused cancelled: <b>' + result.cancelled +
+        '</b>\nRunning job will stop after its current batch: <b>' + result.stopping + '</b>',
+        { parse_mode: 'HTML' },
+      );
       return showHistoricalIndexer(ctx, false);
     } catch (error) {
-      return ctx.reply('❌ Could not resume indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
+      await ctx.answerCbQuery('Could not cancel job.', { show_alert: true });
+      return ctx.reply('❌ ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
     }
   });
 
@@ -1850,30 +1901,6 @@ deliveryBot?.command('start', async (ctx) => {
       '📡 <b>Forward a recent post</b> from the selected source channel. The post identifies the channel and starting message; older available posts will be forwarded into the dump channel.\n\nThe Admin Bot must be an administrator in the source and dump channels.',
       { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('❌ Cancel', 'admin:history:add:cancel')]]) },
     );
-  });
-
-  controllerBot.action('admin:history', async (ctx) => {
-    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.');
-    await ctx.answerCbQuery();
-    try { return await showHistoricalIndexer(ctx); }
-    catch (error) {
-      return ctx.reply('❌ Could not load historical indexer: ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
-    }
-  });
-
-  controllerBot.action(/^admin:history:(start|pause|resume)$/, async (ctx) => {
-    if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.');
-    try {
-      const action = ctx.match[1];
-      if (action === 'start') await startHistoricalIndexer();
-      else if (action === 'pause') await pauseHistoricalIndexer();
-      else await resumeHistoricalIndexer();
-      await ctx.answerCbQuery(action === 'start' ? 'Indexer enabled.' : action === 'pause' ? 'Pause requested.' : 'Paused jobs resumed.');
-      return showHistoricalIndexer(ctx);
-    } catch (error) {
-      await ctx.answerCbQuery('Indexer action failed.', { show_alert: true });
-      return ctx.reply('❌ ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
-    }
   });
 
   controllerBot.command('admin', async (ctx) => {
