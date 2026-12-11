@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 const app = spawn(process.execPath, ['dist-server/server.js'], {
   stdio: 'inherit',
@@ -25,7 +26,10 @@ const hasIndexerConfig = Boolean(
 function startIndexer() {
   if (shuttingDown || !hasIndexerConfig) return;
   console.log('[Supervisor] Starting Bot API historical indexer worker.');
-  worker = spawn(process.env.PYTHON_BIN || 'python3', ['workers/historical_indexer/main.py'], {
+  const venvPython = process.platform === 'win32' ? '.venv/Scripts/python.exe' : '.venv/bin/python';
+  const python = process.env.PYTHON_BIN || (existsSync(venvPython) ? venvPython : 'python3');
+  console.log(`[Supervisor] Using Python interpreter: ${python}`);
+  worker = spawn(python, ['-u', 'workers/historical_indexer/main.py'], {
     stdio: 'inherit',
     env: { ...process.env, HISTORICAL_INDEXER_BOT_TOKEN: controllerToken },
   });
