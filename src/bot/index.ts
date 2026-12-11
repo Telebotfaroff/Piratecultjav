@@ -1733,9 +1733,10 @@ deliveryBot?.command('start', async (ctx) => {
   });
 
   async function showHistoricalIndexer(ctx: any, edit = true) {
-    const [status, jobs] = await Promise.all([getHistoricalIndexerStatus(), listRecentHistoricalJobs(1)]);
+    const [status, jobs, sources] = await Promise.all([getHistoricalIndexerStatus(), listRecentHistoricalJobs(1), listHistoricalSources(10)]);
     const job = jobs[0] || null;
-    const source = job ? escapeHtml(job.source_chat_id) : 'Forward a channel post to begin';
+    const sourceInfo = job ? sources.find(item => item.source_chat_id === job.source_chat_id) : null;
+    const source = job ? escapeHtml(sourceInfo?.title || sourceInfo?.source_username || job.source_chat_id) : 'Forward a channel post to begin';
     const state = job ? escapeHtml(job.status.toUpperCase()) : 'WAITING';
     const anchor = Number(job?.end_message_id || 0);
     const current = Number(job?.last_processed_message_id || 0);
@@ -1792,21 +1793,18 @@ deliveryBot?.command('start', async (ctx) => {
   controllerBot.action('admin:history:stop', async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
-      const result = await cancelHistoricalIndexer();
       await pauseHistoricalIndexer();
-      await ctx.answerCbQuery('Stop requested. Current batch will checkpoint first.');
-      await ctx.reply(
-        '🛑 <b>Historical indexing stopped</b>\n\nQueued jobs cancelled: <b>' + result.cancelled +
-        '</b>\nRunning jobs stopping after the current batch: <b>' + result.stopping + '</b>',
-        { parse_mode: 'HTML' },
-      );
+      await ctx.answerCbQuery('Indexing paused.');
+      await ctx.reply('⏸ <b>Historical reindex paused</b>\\n\\nThe current checkpoint is preserved. Press Resume when you want to continue.', {
+        parse_mode: 'HTML',
+        ...Markup.inlineKeyboard([[Markup.button.callback('▶️ Resume indexing', 'admin:history:start')], [Markup.button.callback('📊 History', 'admin:history')]]),
+      });
       return showHistoricalIndexer(ctx, false);
     } catch (error) {
-      await ctx.answerCbQuery('Could not stop indexing.', { show_alert: true });
+      await ctx.answerCbQuery('Could not pause indexing.', { show_alert: true });
       return ctx.reply('❌ ' + escapeHtml(error instanceof Error ? error.message : String(error)), { parse_mode: 'HTML' });
     }
   });
-
   controllerBot.action(/^admin:history:cancel:(\d+)$/, async (ctx) => {
     if (!isAdmin(ctx.from?.id)) return ctx.answerCbQuery('Unauthorized.', { show_alert: true });
     try {
