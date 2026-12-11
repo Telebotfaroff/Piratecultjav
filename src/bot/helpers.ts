@@ -10,7 +10,7 @@ import { getSetting, setSetting } from '../services/settings.ts';
 import { sendDumpVideoToUser } from '../services/dump.ts';
 import { recordVideoDeliveryEvent, getVideoDeliveryAnalytics } from '../services/videoAnalytics.ts';
 import { getActiveBotRole } from './state.ts';
-import { searchMediaPartGroups, getMediaPartGroup } from '../services/mediaParts.ts';
+import { searchMediaPartGroups, getMediaPartGroup, validateMediaPartSequence } from '../services/mediaParts.ts';
 
 async function notifyNotFound(ctx: any, query: string, source: string): Promise<void> {
   try {
@@ -263,15 +263,20 @@ export async function deliverMediaPartGroup(bot: Telegraf, ctx: any, groupId: st
   let reserved=false;let reservationId:string|null=null;let sent=0;
   try {
     const group=await getMediaPartGroup(groupId);
-    if(!group||group.parts.length<2)return ctx.reply('⚠️ Multipart collection not found.');
-    if(group.expected_parts&&group.parts.length<group.expected_parts)return ctx.reply(`⚠️ Collection incomplete: ${group.parts.length}/${group.expected_parts} parts indexed. Try again after indexing finishes.`);
+    if(!group)return ctx.reply('⚠️ Multipart collection not found.');
+    const sequence = validateMediaPartSequence(group);
+    if(!sequence.complete){
+      const missing = sequence.missingParts.length ? ' Missing: ' + sequence.missingParts.join(', ') + '.' : '';
+      const duplicates = sequence.duplicateParts.length ? ' Duplicate part numbers: ' + sequence.duplicateParts.join(', ') + '.' : '';
+      return ctx.reply(`⚠️ Collection is incomplete or inconsistent: ${group.parts.length}/${sequence.expectedParts} parts indexed.${missing}${duplicates} Please retry after indexing is repaired.`);
+    }
     if(!isAdmin(ctx.from.id)){
       const fs=await checkUserForceSub(bot,ctx.from.id);
       if(!fs.passed){const rows=fs.missingChannels.map(ch=>[Markup.button.url(ch.request_mode?'📨 Request to Join '+ch.title:'Join '+ch.title,ch.invite_link||'https://t.me/'+ch.channel_id.replace('@',''))]);rows.push([Markup.button.callback('🔄 Check Again / Download All Parts',`downloadparts:${groupId}`)]);return ctx.reply('🔒 Join the required channel(s), then tap Download All Parts again.',Markup.inlineKeyboard(rows));}
       reservationId=randomUUID();const allowance=await consumeVideoDownload(ctx.from.id,reservationId);
       if(!allowance.allowed)return ctx.reply('🚫 Daily video limit reached.');reserved=true;
     }
-    const parts=[...group.parts].sort((a,b)=>a.part_number-b.part_number||a.source_message_id-b.source_message_id);
+    const parts=sequence.orderedParts;
     for(let i=0;i<parts.length;i++){
       await ctx.telegram.copyMessage(ctx.chat.id,parts[i].source_chat_id,Number(parts[i].source_message_id),{
         caption:i===0?`🎬 <b>${escapeHtml(group.title||group.group_key)}</b>\n📦 Part 1/${parts.length}\n📢 More videos: https://t.me/piratedcult`:`📦 Part ${i+1}/${parts.length}`,
