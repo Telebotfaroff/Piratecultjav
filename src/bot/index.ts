@@ -13,7 +13,7 @@ import { recordMissedCode, listMissedCodes, removeMissedCode } from '../services
 import { sendDumpVideoToUser, storeThumbnailInDumpChannel } from '../services/dump.ts';
 import { installMessageDeleteTimer } from '../services/messageDeleteTimer.ts';
 import { getSetting, setSetting } from '../services/settings.ts';
-import { addDeliveryBot, getDeliveryBots, getActiveDeliveryBotId, selectDeliveryBot, replaceActiveDeliveryBot, removeDeliveryBot } from '../services/deliveryBots.ts';
+import { addDeliveryBot, getDeliveryBots, getActiveDeliveryBot, getActiveDeliveryBotId, selectDeliveryBot, replaceActiveDeliveryBot, removeDeliveryBot } from '../services/deliveryBots.ts';
 import { classifyTelegramError, isRetryableTelegramError, withTelegramRetry } from '../services/telegramErrors.ts';
 import { recordVideoDeliveryEvent, getVideoDeliveryAnalytics } from '../services/videoAnalytics.ts';
 import { deliverVideoToUser, downloadAllSearchResults, launchDownloadAllSearchResults, showAdminVideoEditMenu, sendReferralLeaderboard, sendUserPlan, sendReferralInfo, escapeHtml, handleSearchQuery, deliverMediaPartGroup, showForceSubAdminMenu, showAdminSettings, formatTimer } from './helpers.ts';
@@ -137,10 +137,15 @@ let deliveryRestartPromise: Promise<boolean> | null = null;
 async function restartDeliveryRuntime(): Promise<boolean> {
   if (deliveryRestartPromise) return deliveryRestartPromise;
   deliveryRestartPromise = (async () => {
-    // Always reload the selected token: dashboard/Telegram manager changes are persisted
-    // before this restart is requested.
-    try { configuredDeliveryToken = await getSetting<string>('delivery_bot_token', ''); }
-    catch (error) {
+    // The Delivery Bot Manager is the source of truth. The legacy setting is
+    // synchronised for startup compatibility, but must not override the selected bot.
+    try {
+      const selectedBot = await getActiveDeliveryBot();
+      configuredDeliveryToken = selectedBot?.token || '';
+      if (configuredDeliveryToken) {
+        await setSetting('delivery_bot_token', configuredDeliveryToken);
+      }
+    } catch (error) {
       console.error('[DeliveryBot] Could not reload selected bot configuration:', error);
       return false;
     }
@@ -170,8 +175,13 @@ async function restartDeliveryRuntime(): Promise<boolean> {
       runtimeDeliveryToken = configuredDeliveryToken;
       cachedBotUsername = null;
     } else if (!previousBot) {
-      console.error('[DeliveryBot] No delivery middleware is registered yet; restart the service once to initialize the first delivery bot.');
-      return false;
+      // The service may have booted before a delivery bot was configured. In that
+      // case there is no registered delivery middleware to transfer. Rebuild the
+      // runtime once so setupBots() registers every delivery handler on a fresh bot.
+      // This rare bootstrap path restarts the controller too; normal restarts remain
+      // isolated to the delivery bot.
+      console.warn('[DeliveryBot] No existing delivery instance; rebuilding bot runtime to register delivery handlers.');
+      return startBotPolling();
     }
 
     const target = deliveryBotInstance;
