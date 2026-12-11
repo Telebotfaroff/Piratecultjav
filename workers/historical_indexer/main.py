@@ -59,6 +59,8 @@ class HistoricalIndexer:
         self.worker_id = os.environ.get("INDEXER_WORKER_ID", f"{socket.gethostname()}-{uuid.uuid4().hex[:8]}")
         self.poll_interval = max(2, int(os.environ.get("POLL_INTERVAL_SECONDS", "5")))
         self.batch_size = min(max(int(os.environ.get("BATCH_SIZE", "50")), 1), 100)
+        # One forwarded post per API call, paced below common channel limits.
+        self.forward_delay = min(max(float(os.environ.get("FORWARD_DELAY_SECONDS", "3.2")), 3.1), 30.0)
         self.stop_event = asyncio.Event()
         self.pool: asyncpg.Pool | None = None
         self.bot_token = ""
@@ -190,10 +192,11 @@ class HistoricalIndexer:
         origin_chat = origin.get("chat") or {}
         canonical_chat_id = str(origin_chat.get("id") or source_chat_id)
         media = media_payload(message)
-        if not source_message_id or not media:
-            return
-        media_type, item = media
         caption = str(message.get("caption") or message.get("text") or "")
+        if not source_message_id or (not media and not caption):
+            return
+        # Persist text-only posts too, so repeat scans can deduplicate them.
+        media_type, item = media if media else ("other", {})
         code_match = CODE_PATTERN.search(caption)
         part_match = PART_PATTERN.search(caption)
         part_number = int(part_match.group(1)) if part_match else None
@@ -217,7 +220,16 @@ class HistoricalIndexer:
                   part_group_key,part_number,part_total
                 ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12,$13,$14)
                 ON CONFLICT(source_chat_id,source_message_id) DO UPDATE SET
-                  metadata=EXCLUDED.metadata,updated_at=NOW()
+                  media_type=EXCLUDED.media_type,
+                  code=COALESCE(EXCLUDED.code,public.media_source_refs.code),
+                  caption=COALESCE(EXCLUDED.caption,public.media_source_refs.caption),
+                  media_group_id=COALESCE(EXCLUDED.media_group_id,public.media_source_refs.media_group_id),
+                  file_unique_id=COALESCE(EXCLUDED.file_unique_id,public.media_source_refs.file_unique_id),
+                  mime_type=COALESCE(EXCLUDED.mime_type,public.media_source_refs.mime_type),
+                  file_size=COALESCE(EXCLUDED.file_size,public.media_source_refs.file_size),
+                  message_date=COALESCE(EXCLUDED.message_date,public.media_source_refs.message_date),
+                  metadata=public.media_source_refs.metadata || EXCLUDED.metadata,
+                  updated_at=NOW()
                 RETURNING id
                 """,
                 canonical_chat_id, int(source_message_id), media_type,
@@ -252,9 +264,80 @@ class HistoricalIndexer:
                     canonical_chat_id, part_key[:180], caption[:180] if caption else None, part_total,
                 )
 
+    async def existing_source_message_ids(self, source_chat_id: str, message_ids: list[int]) -> set[int]:
+        """Return source IDs already indexed, including text-only posts."""
+        assert self.pool
+        if not message_ids:
+            return set()
+        rows = await self.pool.fetch(
+            """
+            SELECT source_message_id
+            FROM public.media_source_refs
+            WHERE source_chat_id=$1 AND source_message_id = ANY($2::bigint[])
+            """,
+            source_chat_id, message_ids,
+        )
+        return {int(row["source_message_id"]) for row in rows}
+
+    async def repair_existing_part_metadata(self, source_chat_id: str, message_ids: list[int]) -> int:
+        """Rebuild multipart fields from captions already stored in the database."""
+        assert self.pool
+        if not message_ids:
+            return 0
+        rows = await self.pool.fetch(
+            """
+            SELECT id,caption,code FROM public.media_source_refs
+            WHERE source_chat_id=$1 AND source_message_id = ANY($2::bigint[])
+            """,
+            source_chat_id, message_ids,
+        )
+        updates: list[tuple[Any, int, int | None, str, str | None]] = []
+        groups: dict[str, tuple[str | None, int | None]] = {}
+        for row in rows:
+            caption = str(row["caption"] or "")
+            part_match = PART_PATTERN.search(caption)
+            if not part_match:
+                continue
+            code_match = CODE_PATTERN.search(caption)
+            part_number = int(part_match.group(1))
+            part_total = int(part_match.group(2)) if part_match.group(2) else None
+            clean_title = re.sub(r"[^a-zA-Z0-9]+", " ", PART_PATTERN.sub("", caption)).strip().lower()
+            group_key = (code_match.group(0).upper() if code_match else clean_title)[:180]
+            if not group_key:
+                continue
+            code = code_match.group(0).upper() if code_match else row["code"]
+            updates.append((row["id"], part_number, part_total, group_key, code))
+            groups[group_key] = (caption[:180] or None, part_total)
+        if updates:
+            async with self.pool.acquire() as connection:
+                await connection.executemany(
+                    """
+                    UPDATE public.media_source_refs
+                    SET part_group_key=$4,part_number=$2,part_total=$3,
+                        code=COALESCE(code,$5),updated_at=NOW()
+                    WHERE id=$1
+                    """,
+                    updates,
+                )
+                for key, (title, expected) in groups.items():
+                    await connection.execute(
+                        """
+                        INSERT INTO public.media_part_groups(source_chat_id,group_key,title,expected_parts,part_count,updated_at)
+                        VALUES($1,$2,$3,$4,
+                          (SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),NOW())
+                        ON CONFLICT(source_chat_id,group_key) DO UPDATE SET
+                          title=COALESCE(EXCLUDED.title,public.media_part_groups.title),
+                          expected_parts=GREATEST(COALESCE(public.media_part_groups.expected_parts,0),COALESCE(EXCLUDED.expected_parts,0)),
+                          part_count=(SELECT COUNT(*) FROM public.media_source_refs WHERE source_chat_id=$1 AND part_group_key=$2),
+                          updated_at=NOW()
+                        """,
+                        source_chat_id, key, title, expected,
+                    )
+        return len(updates)
+
     async def update_progress(
         self, job: asyncpg.Record, next_message_id: int,
-        scanned: int, forwarded: int, skipped: int, failed: int,
+        scanned: int, forwarded: int, skipped: int, failed: int, duplicates: int,
     ) -> str:
         assert self.pool
         async with self.pool.acquire() as connection:
@@ -267,12 +350,13 @@ class HistoricalIndexer:
                         indexed_count=indexed_count+$4,
                         skipped_count=skipped_count+$5,
                         failed_count=failed_count+$6,
+                        duplicate_count=duplicate_count+$7,
                         heartbeat_at=NOW(),lease_expires_at=NOW()+INTERVAL '3 minutes',
                         updated_at=NOW()
-                    WHERE id=$1 AND lease_owner=$7
+                    WHERE id=$1 AND lease_owner=$8
                     RETURNING status,cancel_requested
                     """,
-                    job["id"], next_message_id, scanned, forwarded, skipped, failed, self.worker_id,
+                    job["id"], next_message_id, scanned, forwarded, skipped, failed, duplicates, self.worker_id,
                 )
                 if not state:
                     return "lost"
@@ -318,65 +402,54 @@ class HistoricalIndexer:
                 lower = cursor
                 upper = min(anchor, cursor + self.batch_size - 1)
                 message_ids = list(range(lower, upper + 1))
-                try:
-                    forwarded = await self.api_call(
-                        "forwardMessages",
-                        {
-                            "chat_id": self.dump_chat_id,
-                            "from_chat_id": source_chat_id,
-                            "message_ids": message_ids,
-                            "disable_notification": True,
-                        },
-                    )
-                except BotApiError as exc:
-                    description = str(exc).lower()
-                    if exc.error_code != 400 or not any(term in description for term in (
-                        "message to forward not found", "message can't be forwarded",
-                        "message_id_invalid", "message identifier is not specified",
-                        "protected content",
-                    )):
-                        raise
-                    # A single protected/deleted post can make a bulk request fail.
-                    # Fall back to individual forwards so one bad ID cannot discard
-                    # the other valid posts in the same range.
-                    LOG.warning("Bulk forward rejected; retrying IDs individually | range=%s..%s | %s", lower, upper, exc)
-                    forwarded = []
-                    for message_id in message_ids:
-                        try:
-                            item = await self.api_call(
-                                "forwardMessage",
-                                {
-                                    "chat_id": self.dump_chat_id,
-                                    "from_chat_id": source_chat_id,
-                                    "message_id": message_id,
-                                    "disable_notification": True,
-                                },
-                            )
-                            if isinstance(item, dict):
-                                forwarded.append(item)
-                        except BotApiError as single_error:
-                            single_description = str(single_error).lower()
-                            if single_error.error_code == 400 and any(term in single_description for term in (
-                                "message to forward not found", "message can't be forwarded",
-                                "message_id_invalid", "message identifier is not specified",
-                                "protected content",
-                            )):
-                                continue
-                            raise
+                existing_ids = await self.existing_source_message_ids(source_chat_id, message_ids)
+                repaired = await self.repair_existing_part_metadata(source_chat_id, message_ids)
+                missing_ids = [message_id for message_id in message_ids if message_id not in existing_ids]
+                sent = 0
+                unavailable = 0
 
-                forwarded = forwarded if isinstance(forwarded, list) else []
-                for forwarded_message in forwarded:
+                # Never burst-forward a multi-message batch into the dump channel.
+                # One message per API call with a conservative per-message interval.
+                for message_id in missing_ids:
                     try:
-                        await self.store_forwarded_media(source_chat_id, forwarded_message)
-                    except Exception:
-                        LOG.exception("Could not store forwarded media metadata | job_id=%s | dump_message_id=%s",
-                                      job_id, forwarded_message.get("message_id"))
+                        forwarded_message = await self.api_call(
+                            "forwardMessage",
+                            {
+                                "chat_id": self.dump_chat_id,
+                                "from_chat_id": source_chat_id,
+                                "message_id": message_id,
+                                "disable_notification": True,
+                            },
+                        )
+                        if isinstance(forwarded_message, dict):
+                            await self.store_forwarded_media(source_chat_id, forwarded_message)
+                            sent += 1
+                        else:
+                            unavailable += 1
+                    except BotApiError as single_error:
+                        description = str(single_error).lower()
+                        if single_error.error_code == 400 and any(term in description for term in (
+                            "message to forward not found", "message can't be forwarded",
+                            "message_id_invalid", "message identifier is not specified",
+                            "protected content",
+                        )):
+                            unavailable += 1
+                            LOG.info("Skipping unavailable source post | message_id=%s | %s", message_id, single_error)
+                        else:
+                            raise
+                    # api_call honors Telegram's retry_after on 429 responses.
+                    # This keeps normal traffic below ~19 forwarded posts/minute.
+                    await asyncio.sleep(self.forward_delay)
 
                 scanned = len(message_ids)
-                sent = len(forwarded)
-                skipped = max(0, scanned - sent)
+                duplicates = len(existing_ids)
+                skipped = unavailable
                 next_cursor = upper
-                state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0)
+                state = await self.update_progress(job, next_cursor, scanned, sent, skipped, 0, duplicates)
+                LOG.info(
+                    "Historical batch complete | job_id=%s | range=%s..%s | existing=%s | forwarded=%s | unavailable=%s | repaired_parts=%s | delay=%.1fs",
+                    job_id, lower, upper, duplicates, sent, unavailable, repaired, self.forward_delay,
+                )
                 cursor = upper + 1
                 if state == "cancel":
                     await self.finish_job(job_id, "cancelled")
@@ -386,9 +459,6 @@ class HistoricalIndexer:
                     return
                 if state != "running":
                     return
-
-                # Conservative pacing keeps the dump channel and Bot API under control.
-                await asyncio.sleep(1.0)
 
             if self.stop_event.is_set():
                 await self.release_job(job_id)
