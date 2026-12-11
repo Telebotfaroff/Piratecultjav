@@ -10,13 +10,14 @@ export interface HistoricalIndexerStatus {
   paused: number;
   completed: number;
   failed: number;
+  cancelled: number;
   total: number;
 }
 
 export async function getHistoricalIndexerStatus(): Promise<HistoricalIndexerStatus> {
   const supabase = getSupabase();
   const enabled = await getSetting<boolean>(CONTROL_KEY, false);
-  const statuses = ['queued', 'running', 'paused', 'completed', 'failed'] as const;
+  const statuses = ['queued', 'running', 'paused', 'completed', 'failed', 'cancelled'] as const;
   const counts = await Promise.all(statuses.map(async (status) => {
     const { count, error } = await supabase
       .from('historical_index_jobs')
@@ -25,8 +26,8 @@ export async function getHistoricalIndexerStatus(): Promise<HistoricalIndexerSta
     if (error) throw new Error(`Failed counting historical ${status} jobs: ${error.message}`);
     return count ?? 0;
   }));
-  const [queued, running, paused, completed, failed] = counts;
-  return { enabled, queued, running, paused, completed, failed, total: counts.reduce((sum, value) => sum + value, 0) };
+  const [queued, running, paused, completed, failed, cancelled] = counts;
+  return { enabled, queued, running, paused, completed, failed, cancelled, total: counts.reduce((sum, value) => sum + value, 0) };
 }
 
 export async function startHistoricalIndexer(): Promise<void> {
