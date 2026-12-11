@@ -499,7 +499,7 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
 
     let html = `🔍 <b>Search Results for:</b> <code>${escapeHtml(rawQuery)}</code>\n`;
-    html += `📊 <b>Found:</b> ${total} video${total === 1 ? '' : 's'} · <b>Page:</b> ${page + 1}/${totalPages}\n`;
+    html += `📊 <b>Found:</b> ${total + partGroups.length} item${total + partGroups.length === 1 ? '' : 's'} · <b>Page:</b> ${page + 1}/${totalPages}\n`;
     html += `─────────────────────────\n\n`;
 
     const keyboardButtons: any[] = [];
