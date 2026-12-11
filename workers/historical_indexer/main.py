@@ -441,6 +441,8 @@ class HistoricalIndexer:
         ))
 
     async def start_progress_notifications(self, job: asyncpg.Record, anchor: int) -> None:
+        self.progress_messages = []
+        self.progress_task = None
         self.progress_state = {
             "job_id": int(job["id"]),
             "source_chat_id": str(job["source_chat_id"]),
