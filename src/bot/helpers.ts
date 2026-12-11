@@ -475,7 +475,7 @@ async function handleSearchQuery(ctx: any, rawQuery: string, page = 0) {
             ch.invite_link || 'https://t.me/' + ch.channel_id.replace('@', ''),
           ),
         ]);
-        rows.push([Markup.button.callback('✅ Check Membership', 'check_sub')]);
+        rows.push([Markup.button.callback('✅ Check Membership', 'check_sub:search:' + encodeURIComponent(rawQuery))]);
         const gateText = '🔒 <b>Join the required channel(s) first</b>\n\nSubscribe to every channel below, then tap Check Membership to continue.';
         if (ctx.callbackQuery) {
           try {
